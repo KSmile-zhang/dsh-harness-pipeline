@@ -1,0 +1,97 @@
+﻿# dsh-harness-pipeline
+
+**用 DeepSeek Harness（DSH）当统筹层，把编码交给 Codex 的 GPT 执行，把评审交给 Claude Code 的另一个模型家族。**
+
+一个模型做完整条链路时，它既写代码又给自己判分，盲区是同一份的。这个仓库把三个 harness 拼成一条流水线：**DSH 负责理解需求、拆单、写验收、最终裁决；Codex 负责读代码、写代码、跑命令；Claude Code 只读评审**。每个角色的产出都落盘成文件，任何一步都能被父级独立复核。
+
+```
+        用户
+         │  需求 / 改需求
+         ▼
+   ┌──────────────┐   写 TASK-0N.md + verify.ps1
+   │ DSH (父)     │──────────────────────────────┐
+   │ 派单 / 裁决  │◄─────────────────────────────┤
+   └──────┬───────┘   RESULT.md / final.md       │
+          │ delegate.ps1                          │
+          ▼                                       │
+   ┌──────────────┐   ┌──────────────┐   ┌───────┴──────┐
+   │ Codex (GPT)  │   │ 跨 harness   │   │ Claude Code  │
+   │ 执行 / 自检  │──►│ 看板 (实时流)│◄──│ 只读评审     │
+   └──────────────┘   └──────────────┘   └──────────────┘
+```
+
+## 为什么不是"一个 agent 干完"
+
+- **盲区不同源**：评审用的 Claude 和写代码用的 Codex 不是同一个模型家族，同一处逻辑错误同时骗过两方的概率显著下降。
+- **验收先于执行**：`-Verify` 的脚本必须在派单前就存在，worker 无法事后自定义"完成"。实测中这一条抓到过"把试渲染图直接当成品交付"的情况。
+- **父级不读代码**：主对话只拿摘要和文件路径，上下文不会被 3000 行日志污染；需要细节时再按 run id 取。
+
+## 组成
+
+| 角色 | 载体 | 职责 |
+|---|---|---|
+| 父（统筹） | DSH 主会话 + `skill/harness-pipeline/` | 拆单、写验收、派单、合并、最终裁决 |
+| 执行 | Codex CLI（`gpt-6.2-astra` 等） | 读写文件、跑命令、跑测试、自检 |
+| 评审 | Claude Code CLI（sonnet/haiku/opus） | 只读评审、挑错、A/B 对比 |
+| 看板 | `plugins/harness-board/` | DSH 右栏实时显示每次运行的过程、模型、权限、轮次 |
+
+## 目录结构
+
+```
+skill/harness-pipeline/
+  SKILL.md                 给父模型读的操作手册（分流表、工单写法、验收阶梯）
+  scripts/delegate.ps1     派单：写 TASK-0N.md → POST 看板 → 起 worker
+  scripts/run-agent.mjs    把 codex/claude 的 JSON 流渲染成统一日志 + final.md
+  scripts/wait-run.ps1     阻塞等待一个 run 结束（替代手工轮询）
+  scripts/merge-labs.ps1   并行 lab 的文件集断言 + overlay + 合并后验收
+  templates/               工单模板、评审 prompt、Android 验收与模拟器脚本
+plugins/harness-board/     跨 harness 看板（DSH 插件）
+docs/                      从真实项目回收的改进清单
+```
+
+## 快速开始
+
+前置：Node.js ≥ 20、PowerShell 7 或 5.1、DSH 已安装、`codex` 与 `claude` CLI 已登录。
+
+1. **装技能**：把 `skill/harness-pipeline/` 放到 `%USERPROFILE%\.dsh\skills\` 下。
+2. **装看板插件**：`plugins/harness-board/` 放到 DSH 的插件目录，用 `plugin_manager` 装成 bundle；把 `cordis.patch.yml` 里的 `labRoot` 改成你自己的 lab 目录（插件会自动创建）。
+3. **派第一单**：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.dsh\skills\harness-pipeline\scripts\delegate.ps1" `
+  -Title "把 X 函数改成不抛异常" `
+  -Task "目标 / 可改文件 / 边界 / 验收标准（四样都要有）" `
+  -Verify "powershell -NoProfile -ExecutionPolicy Bypass -File <预置验收脚本>" `
+  -Agent codex -Perm workspace -Model auto -WaitSeconds 300
+```
+
+lab 目录默认是 `C:\deepseek\.dsh\lab`，可用 `$env:DSH_LAB_ROOT` 覆盖。
+
+## 三个核心机制
+
+- **TASK 就是工单**：`TASK-0N.md` 落盘，看板按 lab/轮次聚合，返工也是新工单（`TASK-02.md`），历史不会丢。
+- **权限三档**：`read-only` / `workspace` / `full`，分别映射到两家 CLI 的原生沙箱参数；`full` 只在装依赖、访问网络、改仓库外文件时用。
+- **并行 + 合并**：两份 lab 各改不同文件时才能并行，`merge-labs.ps1` 会先断言文件集不相交，再 overlay 到第三份 lab 并重跑验收——"各自通过"不等于"合起来通过"。
+
+## 实测数据（真实任务）
+
+| 任务 | 结果 |
+|---|---|
+| 视频流水线提速（3 张并行工单 + 1 轮评审） | 流畅稿 2.17× 提速；真正成本在验收基础设施，不在写代码 |
+
+Worker 的进程收尾固定约 10s（与沙箱档位无关），所以父侧用"日志出现完成标记即判完成"，比等进程退出快 10 秒以上。
+
+## 已知限制
+
+- **Windows 优先**：脚本是 PowerShell，路径按 Windows 写；Linux/macOS 需要改路径与进程终止方式（`taskkill /T` → 进程组）。
+- **需要两个 CLI**：`codex` 与 `claude` 必须各自登录，凭证不进工单（`delegate.ps1 -SecretVar` 会把明文 key 换成环境变量占位）。
+- **视觉类任务**：Claude 只读沙箱看不了图，第 4 级"独立评审"要换成 GPT 视觉自检 + 人眼终审，`SKILL.md` 里写明了。
+- **不负责编排云端**：只在单机上派进程，不做分布式调度。
+
+## 文档
+
+- [`docs/PIPELINE-FEEDBACK.md`](docs/PIPELINE-FEEDBACK.md) —— 从真实项目里回收的 6 条反馈与落地情况（项目细节已泛化）。
+
+## 许可
+
+未定（暂未附 LICENSE）。

@@ -1,0 +1,31 @@
+{
+  "name": "@local/harness-board",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Right-sidebar board for the cross-harness pipeline: watch Codex and Claude Code runs live, pick their models, and launch interactive sessions.",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs"
+  ],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-client-shortcuts",
+        "@deepseek-ai/dsh-api-terminal-controller"
+      ]
+    }
+  }
+}

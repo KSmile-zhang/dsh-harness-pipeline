@@ -1,0 +1,9 @@
+node_modules/
+*.log
+runs/
+MANIFEST*.md
+.board-port
+.board-state.json
+.board-client.log
+.DS_Store
+Thumbs.db

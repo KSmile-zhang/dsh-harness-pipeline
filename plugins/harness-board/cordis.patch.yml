@@ -1,0 +1,17 @@
+- insert:
+    - id: harness-board
+      name: '@local/harness-board'
+      config:
+        labRoot: 'C:\dsh-lab'
+      # 两个 worker 的候选模型；auto = 按任务规模与风险自动选择（看板会显示理由）
+        codexModels:
+          - auto
+          - gpt-6.2-astra
+          - gpt-6.2-sol
+          - gpt-6.1-terra
+        claudeModels:
+          - auto
+          - claude-sonnet-5-5
+          - claude-haiku-5-5
+          - claude-opus-5-5
+          - claude-fable-5-1
