@@ -25,6 +25,7 @@ whenToUse: 任何"要动文件 / 要跑命令 / 要读超过 100 行 / 要批量
 | **跑基线、跑横评、批量测量、扫目录、统计代码量** | Codex（`-Perm full`） |
 | 装依赖、配环境、排环境故障（模拟器、SDK、网络） | Codex（`-Perm full`） |
 | 通读大文件、跨文件追踪调用链 | Codex（只读也行，`-Perm read-only`） |
+| 资料库 / 语料 / 建索引 | Codex（`-Perm full`） |
 | 独立评审、挑错、方案 A/B | Claude Code（只读） |
 
 ### 只有这些留给自己
@@ -72,25 +73,192 @@ whenToUse: 任何"要动文件 / 要跑命令 / 要读超过 100 行 / 要批量
 
 判定词表包括前端、页面、界面、UI、UX、样式、CSS、布局、排版、配色、视觉、组件、交互、动效、动画、响应式、设计稿、Figma、Tailwind、HTML、Vue、React、SFC。英文忽略大小写。用 `-Agent codex` 或 `-Agent claude` 可直接指定 worker；独立评审用 `-Agent claude -Perm read-only`。给 delegate 加 `-DryRun` 会在 lab 写 TASK 并显示路由理由。
 
-## 并行扇出
+## 并行扇出（完整版）
 
-在 skill 目录执行以下 PowerShell。每项写清可改文件和验收标准。
+多张单互不相干时，用 `scripts\fanout.ps1` 一次派出，墙钟时间约等于最慢一项，而不是各项之和。但并行是有前提的，先过一遍判据再动手。
 
-```powershell
-$tasks = @'
-[
-  {"title":"登录界面","task":"仅改 Login.vue，调整响应式布局。验收：窄屏按钮可见。","target":"src/Login.vue"},
-  {"title":"请求超时","task":"仅改 client.py，给请求加超时。验收：超时测试通过。","target":"client.py"},
-  {"title":"补使用说明","task":"仅改 README.md，补安装命令。验收：示例可运行。","agent":"codex"}
-]
-'@
-.\scripts\fanout.ps1 -Tasks $tasks -LabPrefix release1 -MaxParallel 2 -DryRun
-.\scripts\fanout.ps1 -Tasks $tasks -LabPrefix release1 -MaxParallel 2 -WaitSeconds 1800
+### 能并行的四个条件（缺一不可）
+
+1. **文件集不相交**：每张单在 `target` / 边界里写死各自可改的文件，两两没有交集。
+2. **无数据 / 接口依赖**：A 不需要读 B 的产出，也不需要调用 B 才会写出来的函数、CLI 或数据文件。
+3. **各自能自测**：每张单在自己的 lab 里就能跑出绿的验收，不必等别的单落地。
+4. **验收命令互不阻塞**：不抢同一个端口、数据库、模拟器、锁文件或全局缓存目录。
+
+### 不能并行的典型（改成串行，或拆成两批）
+
+- **语料单依赖代码单的 CLI**：先写的单要给后写的单提供接口。先派代码单，验收绿、接口冻结后，再派语料单去调用它。
+- **两个单改同一个文件**：哪怕改的是不同函数，合并也会冲突，`merge-labs.ps1` 会 `exit 2`。应合成一张单，或按文件拆开。
+- **共享同一个数据库 / 端口 / 模拟器**：两边同时跑会互相踩状态，结果不可复现。要么各配独立实例，要么串行。
+- 一张单的验收要读另一张单刚写出的文件。
+
+### `-MaxParallel` 怎么定
+
+- 默认 **4**。资源紧张或第一次跑，从 1–2 起步。
+- 受两件事约束：**供应商限流**（出现 429 就调小）和**机器内存**（每个 worker 是独立进程，加上构建/浏览器会吃内存）。
+- **超过 6 通常没有收益**：限流和磁盘争用会抵消并发，反而更慢更易失败。
+- 先 `-DryRun` 看计划（输出 `PLAN_TOTAL`），确认拆分无误再真跑。
+
+### 单项失败策略
+
+- 默认：**某一项失败不影响其余项继续跑**，汇总表 `runs\fanout-yyyyMMdd-HHmmss.md` 里该项标红，其余照常出结论。
+- 当前 `fanout.ps1` **没有 `-StopOnError` 参数**，所以"要不要整体判失败"由**自行判断，父级看汇总表**：只要有一项红，就不进入合并，先回工单修那一项。
+- 失败项修好后只重派那一项（换新 lab 或 `-Resume`），不要整批重跑。
+
+### 并行之后必做：合并 + 重跑验收
+
+"各自绿"不等于"合起来绿"：各 lab 的验收只看自己的文件，合并后的接口、导入、共享配置才会暴露冲突。
+
+1. 用 `merge-labs.ps1` 合并（自动断言文件集不相交，见下方「合并两份 lab」）。
+2. 在合并后的目录**重跑完整验收**，不要信 worker 的"全过"自述。
+3. 合并验收绿了，才进入评审检查点（见「评审放在哪个检查点」）。
+
+### 完整示例：一份 tasks.json + 一条命令
+
+`tasks.json`（UTF-8）。三张单文件集不相交，各自带验收：
+
+```json
+{"tasks":[
+  {"title":"登录界面","task":"只改 src/Login.vue，窄屏下按钮可见。验收：node tests/login-check.mjs 输出 OK。","target":"src/Login.vue","agent":"claude"},
+  {"title":"请求超时","task":"只改 client.py，给请求加 10s 超时。验收：python -m pytest tests/test_client.py 全绿。","target":"client.py","agent":"codex"},
+  {"title":"补使用说明","task":"只改 README.md，补安装命令。验收：命令可原样复制运行。","target":"README.md","agent":"codex"}
+]}
 ```
 
-`-Tasks` 也接受 UTF-8 JSON 文件路径和 `{"tasks":[...]}` 包装。每项必填 `title`、`task`，可选 `target`、`agent`、`perm`、`model`、`verify`、`lab`。同批任务使用独立 lab，同时运行的不同批次请指定不同前缀或 lab。资源紧张时从 1–2 个并发开始，配额充足时用默认值 4。
+一条命令（先 `-DryRun`，再真跑）：
 
-从 lab 根目录的 `runs\fanout-yyyyMMdd-HHmmss.md` 查看逐项结论和最终答复路径。超时退出码为 3，已启动的 worker 可在看板继续查看。扇出完成后，必须用 `merge-labs.ps1` 合并各 lab 的改动并复验，命令见下方「合并两份 lab」。
+```powershell
+.\scripts\fanout.ps1 -Tasks .\tasks.json -LabPrefix rel1 -MaxParallel 3 -DryRun
+.\scripts\fanout.ps1 -Tasks .\tasks.json -LabPrefix rel1 -MaxParallel 3 -WaitSeconds 1800
+```
+
+每项必填 `title`、`task`，可选 `target`、`agent`、`perm`、`model`、`verify`、`lab`；`-Tasks` 也可直接传 JSON 字符串。同时运行的不同批次请用不同 `-LabPrefix`。
+
+**看板里怎么同时看两条**：每项在 DSH 看板里是一张独立的 run 卡片，并行时多张卡片同时处于运行态，可并排看各自的事件流（💬🖥️✏️）。逐项结论与最终答复路径看 lab 根目录 `runs\fanout-*.md`。超时退出码为 3，已启动的 worker 仍可在看板继续看。
+
+### 成本口径
+
+- 每次 Codex 收尾固定约 **10 秒**（看板以 ✅ 判定完成，不等进程退出）。
+- 并发 3 时，墙钟 ≈ **最慢一项**，不是三项相加；但 token 与费用是三项相加，并发不省钱，只省时间。
+- 合并与复验是额外的串行成本，别从预算里省掉。
+
+## 前端 / 设计类任务派给 Claude（完整版）
+
+### 路由词表（全表）
+
+`-Agent auto` 检查标题、任务正文和 `-Target`，命中以下任一词即路由到 Claude Code（英文忽略大小写）：
+
+页面、界面、UI、UX、样式、CSS、布局、排版、配色、视觉、组件、交互、动效、动画、响应式、设计稿、Figma、Tailwind、HTML、Vue、React、SFC。
+
+想强制指定就用 `-Agent claude` 或 `-Agent codex`；`-DryRun` 会在 lab 写 TASK 并显示路由理由。
+
+### 为什么给 Claude
+
+- 版式、间距、状态、动效这类**视觉判断**，Claude 更稳，成品更少需要人工返工。
+- Codex 更适合接口、并发、数据、测试这类**可由命令判对错**的工作。
+
+### 不适用（仍归 Codex）
+
+- 后端接口、数据库迁移、并发正确性、性能剖析、批量文件处理。
+- 标题里碰巧带"页面"二字但实质是后端（如"页面接口加分页"）：用 `-Agent codex` 显式指定。
+
+### 模型名必须原样可解析
+
+- 可用：`claude-sonnet-5-5`（完整模型 id，原样传给 `-Model`）。
+- 不可用：`sonnet5.5`、`opus5.5` 这类缩写，claude-code 会直接拒绝（`unrecognized_model`），白烧一轮。
+- 拿不准就用 `-Model auto`，不要手写缩写。
+
+### 权限
+
+- 默认 `-Perm workspace`：只改 lab 内文件，足够写 Vue / HTML / CSS。
+- 要**跑构建、装依赖**（`npm install`、`vite build`）才升到 `-Perm full`，并在工单里写明原因。
+
+### 验收怎么写：把"好看"翻译成可断言的清单
+
+不要写"界面美观"。写成能逐条 yes/no 的断言：
+
+- **断点**：CSS 含 `@media` 档位，如 `(max-width: 480px)`、`(min-width: 768px)`、`(min-width: 1200px)`；窄屏无横向滚动、按钮可见。
+- **交互态**：可点元素有 `:hover`、`:focus-visible`、`:disabled` 样式，且三者视觉上互不相同。
+- **无障碍**：有 `prefers-reduced-motion` 分支关闭动效；文字对比度 ≥ 4.5:1；仅用键盘（Tab / Enter / Esc）可走完主路径；图片有 `alt`，表单控件有 label。
+- **截图对比**：指定视口宽度截图并与基线对比，差异超阈值要给出说明。截图类交付按「验收阶梯」末段走 GPT 视觉自检 + 人眼终审。
+- 以上尽量写成一个可执行脚本（`-Verify`），用 grep / DOM 断言覆盖能断言的部分。
+
+### 与 Codex 的分工
+
+- **Claude**：设计 + 前端实现（组件、样式、交互）。
+- **Codex**：接口、数据、测试、构建脚本。
+- 两边**改的文件必须不相交**才能并行（见「并行扇出（完整版）」）；前端依赖接口时，先冻结接口契约（字段名、状态码、示例 JSON）写进两张单，再并行。
+
+### 只读评审
+
+要让 Claude 只读评审前端候选，用 `-Stage` 把候选复制进评审 lab，prompt 里只给相对路径（沙箱只能读当前工作目录）：
+
+```powershell
+.\scripts\delegate.ps1 -Title "评审登录页" -Lab lab-review `
+  -Stage "candidate=C:\dsh-lab\lab-ui" `
+  -Task "只读。读 candidate/RESULT.md、candidate/src/Login.vue，逐条核对断点/交互态/无障碍清单。" `
+  -Agent claude -Perm read-only -WaitSeconds 240
+```
+
+## 评审放在哪个检查点
+
+评审越早越便宜，但每个检查点抓的东西不同。按任务风险选，不必三个都上。
+
+### A：契约冻结后、实现开工前（最便宜）
+
+- 审的对象：TASK、接口契约、验收清单、文件集划分。
+- 抓什么：验收写不出来、两张单文件集相交、接口字段含糊、遗漏的边界。
+- 改一句工单的代价最低，大改动或并行扇出前**强烈建议**做。
+
+### B：实现落地后（抓"懂了没落实"）
+
+- 审的对象：worker 的 RESULT、MANIFEST、改动文件。
+- 抓什么：worker 嘴上说懂了但代码没落实、验收只做了一半、改了清单外的文件、新引入的二级效应。
+- 在验收阶梯的静态 / 探针 / E2E 都绿之后再派（见「验收阶梯」）。
+
+### C：交付前（按用户视角）
+
+- 审的对象：合并后的整体成品。
+- 抓什么：**能跑但不好用**——文案不通、流程绕、错误提示看不懂、默认值反直觉。
+- 提示词里明确让评审"站在第一次使用的用户角度"走主路径。
+
+### 只读评审的能力边界
+
+- **Bash 被沙箱拒绝**：评审不能跑命令、不能自己复现。
+- **列不出目录**：看不到有哪些文件，只能按 id 猜文件名；所以 prompt 里必须**逐个列出要读的相对路径**。
+- 只能读 cwd 内文件：需要 `-Stage` 把候选复制进来。
+
+### 评审建议必须复核
+
+评审方也会误报（猜错文件名、没跑过代码就下结论）。父级对每条"阻断"自己复核：
+
+1. 去代码或输出里找到证据；找不到的，当作未证实，不计阻断。
+2. 复核成立才写进返工单；阻断与可跟进分开计数（见「收敛规则」）。
+
+## 资料库 / 语料类任务
+
+资料库、语料、建索引这类任务派给 Codex（`-Perm full`），工单从 `templates\TASK-template-corpus.md` 起草。关键约束：
+
+### 库外名篇探针
+
+- 在工单里列出若干**不在库内的名篇**（如 3–5 个已知标题/作者），检索它们的结果必须为"未命中"或明确标注"库外"。
+- 目的：证明检索不是把整个世界硬塞进库，也防止索引对任意查询都返回"像样"的结果。
+- 同时给出若干库内名篇做正向对照：必须命中。
+
+### 行数对账
+
+- 源文件行数 = 入库行数 + 被丢弃行数；三个数都要落盘并在 RESULT.md 里列出。
+- 不相等就是有数据丢失或重复，验收不通过。丢弃必须有原因分类（空行、格式错误、重复）。
+
+### 本地原料优先、禁止重复下载
+
+- 先在本地目录找原料（已有语料、缓存、上次 run 的产物），能用就用。
+- **禁止重复下载**同一份数据：下载前先检查文件是否已存在且校验通过；需要联网的步骤在工单里单独写明。
+
+### `-Scope data` 自己跑到全绿
+
+- 验收脚本支持 `-Scope data`（只验数据层）时，让 worker 在自己的 lab 里反复跑 `-Scope data`，**自己跑到全绿再交**。
+- 父级只看最终输出摘要，并在合并后重跑一遍完整验收。
+- 语料单依赖代码单的 CLI 时，不能与代码单并行（见「并行扇出（完整版）」）。
 
 ## 快速派单
 
@@ -113,7 +281,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.dsh\skill
 | `-Verify "<命令行>"` | 父预置的验收脚本；会写进 TASK 的「边界」和「验收」，并注明禁止修改脚本本身 |
 | `-Stage "candidate=C:\a;baseline=C:\b"` | 把候选/基线**复制进 lab**，只给路径时用目录名做别名 |
 | `-Resume <run id>` | 同一会话续跑（不计入返工轮次，省掉重读文件）。注意 `codex exec resume` 不支持改目录/沙箱 |
-| `-SecretVar "IMG_API_KEY"` | 工单里形如 `sk-…` 的明文会被换成 `<见环境变量 IMG_API_KEY>`，并把"凭证只走环境变量"写进边界；发现明文却没给这个参数会直接 `exit 4` 拒绝派单 |
+| `-SecretVar "IMG_API_KEY"` | 工单里形如 API 密钥前缀的明文会被换成 `<见环境变量 IMG_API_KEY>`，并把"凭证只走环境变量"写进边界；发现明文却没给这个参数会直接 `exit 4` 拒绝派单 |
 | `-WaitSeconds 0` | 不等，直接回 run id；`300` = 最多等 5 分钟再回来读结论 |
 
 ### 等一个 run 结束（别用 Start-Sleep 轮询）

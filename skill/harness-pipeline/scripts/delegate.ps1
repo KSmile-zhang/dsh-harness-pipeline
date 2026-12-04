@@ -29,13 +29,68 @@ function Resolve-AgentRoute {
   return @{ Agent = 'codex'; Reason = '执行类默认 Codex' }
 }
 
-if ($Agent -eq 'auto') {
+$autoAgent = $Agent -eq 'auto'
+if ($autoAgent) {
   $route = Resolve-AgentRoute "$Title $Task" $Target
   $Agent = $route.Agent
 } else {
   $route = @{ Agent = $Agent; Reason = "显式指定 $Agent" }
 }
-if ($RouteOnly) { return $route.Agent }
+
+$tiers = @{
+  codex  = @{ low = 'gpt-6.2-sol'; mid = 'gpt-6.2-astra'; high = 'gpt-6.2-astra'; 'high+' = 'gpt-6.2-astra' }
+  claude = @{ low = 'claude-haiku-5-5'; mid = 'claude-sonnet-5-5'; high = 'claude-opus-5-5'; 'high+' = 'claude-fable-5-1' }
+}
+$available = @($tiers.codex.Values) + @($tiers.claude.Values) + 'gpt-6.1-terra' | Sort-Object -Unique
+$Model = $Model.Trim().ToLowerInvariant()
+$automatic = $Model -eq 'auto'
+if (-not $automatic) {
+  if ($Model -match '^(opus|sonnet|haiku)-?5[.-]5$') {
+    $Model = 'claude-' + $Matches[1] + '-5-5'
+  } elseif ($Model -eq 'fable-5-1') {
+    $Model = 'claude-fable-5-1'
+  }
+  if ($Model -notin $available) {
+    [Console]::Error.WriteLine("未知模型 '$Model'。可用模型：auto, " + ($available -join ', '))
+    exit 2
+  }
+  if ($Model -like 'claude-*' -and $autoAgent) {
+    $Agent = 'claude'
+    $route.Reason = '显式 Claude 模型'
+  } elseif ($Model -like 'gpt-*' -and $autoAgent) {
+    $Agent = 'codex'
+    $route.Reason = '显式 Codex 模型'
+  }
+}
+if ($RouteOnly) { return $Agent }
+
+function Select-TaskModel {
+  param([string]$Text, [string]$LabDir)
+  if ($Text -match '图像|配图|插画|海报|生图|画一张|midjourney|stable diffusion|dall-e') {
+    return @{ Type = '图像任务'; Tier = 'high'; Reason = '图像任务 → high' }
+  }
+  if ($Text -match '建库|语料|语料库|数据集|索引|建索引|corpus|dataset|采集|爬取|抓取') {
+    return @{ Type = '资料库任务'; Tier = 'mid'; Reason = '资料库/语料任务 → mid' }
+  }
+
+  # 其余工单沿用看板的风险、规模和返工轮次评分。
+  $body = $Text -replace '不(?:要|必|需要|得)?重构|禁止重构|别重构|no refactor', ' '
+  $risk = '安全|鉴权|认证|权限|迁移|数据库|并发|计费|支付|加密|删除|security|auth(?:entication|orization)?|migration|concurren|billing|encrypt'
+  $score = [Math]::Min(4, 2 * [regex]::Matches($body, $risk, 'IgnoreCase').Count)
+  if ($body -match '重构|新功能|架构|多文件|refactor|architecture|feature') { $score += 2 }
+  if ($body -match '格式化|重命名|注释|文档|拼写|typo|format(?:ting)?|rename|comment|docs?\b') { $score -= 2 }
+  $lastRound = Get-ChildItem -LiteralPath $LabDir -Filter 'TASK-*.md' -File |
+    ForEach-Object { if ($_.Name -match '^TASK-(\d+)\.md$') { [int]$Matches[1] } } |
+    Measure-Object -Maximum
+  if (('TASK-{0:D2}' -f (1 + [int]$lastRound.Maximum)) -match '^task[-_ ]?0?[2-9]') { $score-- }
+  if ($Text.Length -gt 3000) { $score++ }
+  if ($Text -match '唯一可改文件[：:]\s*`?([^`\r\n]+)') {
+    $file = [IO.Path]::Combine($LabDir, $Matches[1].Trim())
+    if ((Get-Item -LiteralPath $file -ErrorAction SilentlyContinue).Length -gt 80KB) { $score++ }
+  }
+  $tier = if ($score -ge 6) { 'high+' } elseif ($score -ge 4) { 'high' } elseif ($score -ge 2) { 'mid' } else { 'low' }
+  return @{ Tier = $tier; Reason = "自动: score=$score → $tier" }
+}
 
 $keyPattern = 'sk-[A-Za-z0-9_-]{8,}'
 $secretNames = @()
@@ -73,12 +128,56 @@ if (-not (Test-Path $labDir)) {
   Write-Output ("lab created : " + $labDir)
 }
 
+$reason = '显式指定模型'
+if ($automatic) {
+  $selection = Select-TaskModel "$Title`n$Task`n$Target`n$Verify" $labDir
+  $Model = $tiers[$Agent][$selection.Tier]
+  $reason = $selection.Reason
+  if ($selection.Type) { Write-Output "type: $($selection.Type)" }
+}
+
+$switchLine = $null
+if ($Resume -and $automatic -and -not $PSBoundParameters.ContainsKey('Model')) {
+  if ($DryRun) {
+    $stateFile = Join-Path $labRoot '.board-state.json'
+    $history = if (Test-Path -LiteralPath $stateFile) {
+      (Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8 | ConvertFrom-Json).runs
+    }
+    $history = @($history)
+    [array]::Reverse($history)
+  } else {
+    $state = Invoke-WebRequest -Uri ($base + '/harness-board') -Headers @{ 'x-harness-board' = '1' } -UseBasicParsing -TimeoutSec 10
+    $history = ($state.Content | ConvertFrom-Json).runs
+  }
+  $source = $history | Where-Object { $_.id -eq $Resume } | Select-Object -First 1
+  if (-not $source) {
+    foreach ($entry in $history) {
+      if ($entry.lab -ne $Lab) { continue }
+      $sessionId = $entry.sessionId
+      if ($DryRun -and -not $sessionId -and $entry.log -and (Test-Path -LiteralPath $entry.log -PathType Leaf)) {
+        $marker = Select-String -LiteralPath $entry.log -Encoding UTF8 -Pattern '🧵 (?:Claude Code|Codex) 会话 ([a-zA-Z0-9-]{8,})' |
+          Select-Object -First 1
+        if ($marker) {
+          $prefix = $marker.Matches[0].Groups[1].Value
+          if ($Resume.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { $sessionId = $Resume }
+        }
+      }
+      if ($sessionId -eq $Resume) { $source = $entry; break }
+    }
+  }
+  if ($source.model -and $source.model -ne $Model) {
+    $switchLine = "MODEL_SWITCH $($source.model) -> $Model reason=$reason"
+  }
+}
+
 if ($DryRun) {
   $taskPath = Join-Path $labDir ('TASK-' + [guid]::NewGuid().ToString('N') + '.md')
   @("# $Title", '', '## 目标', $Task, '', '## 边界', $Target, '', '## 验收', $Verify) |
     Set-Content -LiteralPath $taskPath -Encoding UTF8
   Write-Output "DRYRUN agent=$Agent model=$Model perm=$Perm lab=$labDir task=$taskPath"
   Write-Output "route: $($route.Reason)"
+  Write-Output "decision: $reason"
+  if ($switchLine) { Write-Output $switchLine }
   exit 0
 }
 # --- -Stage：把候选/基线复制进 lab，让只读评审能在 cwd 内读到 ---
@@ -147,10 +246,11 @@ if (-not $result.run -or -not $result.run.id) {
 }
 
 $run = $result.run
+if ($switchLine) { Write-Output $switchLine }
 Write-Output ('DELEGATED  ' + $result.promptWritten)
 Write-Output ('run       : ' + $run.id)
 Write-Output ('agent     : ' + $run.agent + '  model=' + $run.model + '  perm=' + $run.perm)
-if ($run.decision) { Write-Output ('decision  : ' + $run.decision) }
+Write-Output ('decision  : ' + $reason)
 Write-Output ('cwd       : ' + $run.cwd)
 Write-Output ('log       : ' + $run.log)
 Write-Output ('final     : ' + ($run.log -replace '\.log$', '.final.md'))

@@ -45,10 +45,12 @@ skill/harness-pipeline/
   scripts/wait-run.ps1     阻塞等待一个 run 结束（替代手工轮询）
   scripts/merge-labs.ps1   并行 lab 的文件集断言 + overlay + 合并后验收
   scripts/fanout.ps1       一份任务清单 → 并行派出多个 worker（Codex/Claude 混合）
-  tests/fanout-verify.ps1  扇出与路由的回归验收（24 项）
+  templates/verify-template.ps1   通用验收骨架：-SelfTest 最小可失败性、Invoke-Py 保留 stderr、-Scope 分层
+  templates/TASK-template-corpus.md  资料库/语料类工单模板（原料清单、库外探针、行数对账）
+  tests/                   四套回归：fanout / selection / template / skill（共 89 项断言）
   templates/               工单模板、评审 prompt、Android 验收与模拟器脚本
 plugins/harness-board/     跨 harness 看板（DSH 插件）
-docs/                      从真实项目回收的改进清单
+docs/                      两份真实项目复盘（八场景插画 / 古文触类旁通）
 ```
 
 ## 快速开始
@@ -92,6 +94,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.dsh\skill
 - **权限三档**：`read-only` / `workspace` / `full`，分别映射到两家 CLI 的原生沙箱参数；`full` 只在装依赖、访问网络、改仓库外文件时用。
 - **按任务路由**：`-Agent auto` 时，前端/设计类任务（页面、界面、样式、布局、组件、动效、响应式、Figma、Tailwind、Vue/React…）路由到 **Claude**，其余交给 **Codex**；显式 `-Agent codex|claude` 永远优先，不会被覆盖。
 - **并行 + 合并**：两份 lab 各改不同文件时才能并行，`merge-labs.ps1` 会先断言文件集不相交，再 overlay 到第三份 lab 并重跑验收——"各自通过"不等于"合起来通过"。
+- **验收先于执行**：父级先写 `verify.ps1` 并跑一次**红灯基线**（`-SelfTest` 在空实现上必须红），否则无法区分"脚本太严"和"实现太差"；假绿是比 worker 误报更危险的失败。
 
 ## 实测数据（真实任务）
 
@@ -100,6 +103,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.dsh\skill
 | 视频流水线提速（3 张并行工单 + 1 轮评审） | 流畅稿 2.17× 提速；真正成本在验收基础设施，不在写代码 |
 
 Worker 的进程收尾固定约 10s（与沙箱档位无关），所以父侧用"日志出现完成标记即判完成"，比等进程退出快 10 秒以上。
+
+古文触类旁通（建库 + 检索）的实测：1290 篇语料 / 32 实体 / 309 关系，代码单 9m13s、语料单 22m22s 各一轮过；父级投入约 22 分钟换来一个可用 skill。详见 `docs/PIPELINE-FEEDBACK-guwen.md`。
 
 ## 已知限制
 
