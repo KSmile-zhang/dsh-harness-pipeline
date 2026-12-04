@@ -11,7 +11,9 @@
   # 合并后执行文档与实现对账
   [switch]$DocReview,
   # 文档符号缺失时以退出码 4 失败
-  [switch]$DocStrict
+  [switch]$DocStrict,
+  # 对账时额外参照的目录（默认技能根目录；合并 lab 只有改动文件，靠它判断"符号是否存在"）
+  [string]$DocScope = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -141,6 +143,42 @@ if ($DocReview) {
   $numberMismatches = @()
   $unresolvedNumbers = @()
   $checked = @()
+  # 符号存在性要看"全量树"，合并 lab 只有改动文件，否则满屏假阳性。
+  $scopeRoots = @($Merged)
+  if (-not $DocScope) { $DocScope = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path }
+  if ($DocScope -and (Test-Path -LiteralPath $DocScope)) { $scopeRoots += (Resolve-Path -LiteralPath $DocScope).Path }
+  $scopeFiles = @()
+  foreach ($scopeRoot in ($scopeRoots | Sort-Object -Unique)) {
+    # 测试目录里的字符串会把"缺失符号"伪装成存在，必须排除
+    # 文档自身不能当成"符号存在"的证据；测试目录同理
+    $scopeFiles += @(Get-ChildItem -LiteralPath $scopeRoot -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Extension -ne '.md' -and $_.FullName -notmatch '\\tests?\\' })
+  }
+  $scopeNames = @($scopeFiles | ForEach-Object { $_.Name.ToLowerInvariant() } | Sort-Object -Unique)
+  # 路径也要参与匹配：文档里写 templates\xxx.ps1 时，文件本身可能没在任何源码里出现过
+  $scopePathText = @()
+  foreach ($scopeRoot in ($scopeRoots | Sort-Object -Unique)) {
+    $scopePathText += @(Get-ChildItem -LiteralPath $scopeRoot -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -notmatch '\\tests?\\' } |
+        ForEach-Object { $_.FullName.ToLowerInvariant().Replace('/', '\') })
+  }
+  $scopePathText = ($scopePathText -join "`n")
+  # 参数名同样要收全量树，否则 -Target / -StopOnError 这类会假缺失
+  foreach ($scopePs1 in @($scopeFiles | Where-Object { $_.Extension -eq '.ps1' })) {
+    try {
+      $scopeAst = [System.Management.Automation.Language.Parser]::ParseFile($scopePs1.FullName, [ref]$null, [ref]$null)
+      foreach ($scopeParameter in $scopeAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.ParameterAst] }, $true)) {
+        $parameterNames['-' + $scopeParameter.Name.VariablePath.UserPath] = $true
+      }
+    } catch { }
+  }
+  $scopeText = [System.Text.StringBuilder]::new()
+  foreach ($scopeFile in $scopeFiles) {
+    if ($scopeFile.Length -gt 2MB) { continue }
+    [void]$scopeText.AppendLine([string](Get-Content -LiteralPath $scopeFile.FullName -Raw -Encoding UTF8 -ErrorAction SilentlyContinue))
+  }
+  $scopeText = $scopeText.ToString()
+  $symbolPattern = '^(?<token>-?[A-Za-z0-9_][A-Za-z0-9_.\\/-]*)$'
   $allImplText = ($implText.Values -join "`n")
   $implNames = @($implFiles | ForEach-Object { $_.Name.ToLowerInvariant() })
   $fencePattern = '(?im)^[ \t]{0,3}(?<fence>`{3,}|~{3,})(?<language>[^\r\n]*)\r?\n(?<body>(?s:.*?))^[ \t]{0,3}\k<fence>[`~]*[ \t]*\r?$'
@@ -150,20 +188,36 @@ if ($DocReview) {
     $relativeDoc = $doc.FullName.Substring($Merged.Length).TrimStart('\', '/')
     $text = [string](Get-Content -LiteralPath $doc.FullName -Raw -Encoding UTF8)
     $prose = [regex]::Replace($text, $fencePattern, '')
+    # 负例行（"不可用：xxx"、"禁止 xxx"）不是缺失，是在提醒别用
+    $prose = [regex]::Replace($prose, '(?m)^.*(?:不可用|禁止|不要|别用|unrecognized|拒绝).*$', '')
     foreach ($match in [regex]::Matches($prose, '(?<!`)(`+)([^`\s]+)\1(?!`)')) {
       $symbol = $match.Groups[2].Value
       if (-not $symbol) { continue }
-      $nameHit = $implNames -contains $symbol.ToLowerInvariant()
-      $textHit = $allImplText.IndexOf($symbol, [System.StringComparison]::OrdinalIgnoreCase) -ge 0
-      if ($nameHit -or $textHit -or $parameterNames.ContainsKey($symbol)) { $checked += "符号 $symbol <- $relativeDoc" }
-      else { $missingSymbols += "$symbol <- $relativeDoc" }
+      # 只把"像标识符/路径"的 token 当符号：纯数字、CSS 伪类、中文散文、占位符都不算
+      $symbolMatch = [regex]::Match($symbol, $symbolPattern)
+      if (-not $symbolMatch.Success) { continue }
+      $token = $symbolMatch.Groups['token'].Value
+      $looksLikeSymbol = ($token -match '\.') -or ($token -match '[\\/]') -or ($token -match '^-')
+      if (-not $looksLikeSymbol) { continue }
+      # 目录引用（runs/、templates/）不是符号
+      if ($token -match '[\\/]$') { continue }
+      # 时间/通配占位符是模式，不是真实文件
+      if ($token -match '(?i)yyyy|MMdd|HHmm|\*|[<>]') { continue }
+      $nameHit = $implNames -contains $token.ToLowerInvariant() -or $scopeNames -contains $token.ToLowerInvariant()
+      $textHit = $allImplText.IndexOf($token, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                 $scopeText.IndexOf($token, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                 $scopePathText.Contains($token.ToLowerInvariant().Replace('/', '\'))
+      if ($nameHit -or $textHit -or $parameterNames.ContainsKey($token)) { $checked += "符号 $token <- $relativeDoc" }
+      else { $missingSymbols += "$token <- $relativeDoc" }
     }
     foreach ($block in [regex]::Matches($text, $fencePattern)) {
       if ($block.Groups['language'].Value.Trim() -notin @('powershell', 'json', 'text')) { continue }
       $firstLine = ($block.Groups['body'].Value -split '\r?\n', 2)[0]
       foreach ($fileMatch in [regex]::Matches($firstLine, $filePattern)) {
         $scriptName = $fileMatch.Value
-        if ($implNames -contains $scriptName.ToLowerInvariant()) { $checked += "脚本 $scriptName <- $relativeDoc" }
+        # 用户自己准备的清单文件（文档里的示例名），仓库里不该有
+        if ($scriptName -in @('tasks.json')) { continue }
+        if ($implNames -contains $scriptName.ToLowerInvariant() -or $scopeNames -contains $scriptName.ToLowerInvariant()) { $checked += "脚本 $scriptName <- $relativeDoc" }
         else { $missingScripts += "$scriptName <- $relativeDoc" }
       }
     }
@@ -205,6 +259,10 @@ if ($DocReview) {
     }
   }
 
+  $missingSymbols = @($missingSymbols | Sort-Object -Unique)
+  $missingScripts = @($missingScripts | Sort-Object -Unique)
+  $numberMismatches = @($numberMismatches | Sort-Object -Unique)
+  $unresolvedNumbers = @($unresolvedNumbers | Sort-Object -Unique)
   $reportLines = @('# 文档对账报告', '', '## 符号缺失')
   if ($missingSymbols.Count) { $reportLines += ($missingSymbols | ForEach-Object { "- $_" }) } else { $reportLines += '- 无' }
   $reportLines += @('', '## 脚本缺失')
