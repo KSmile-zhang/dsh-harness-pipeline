@@ -20,18 +20,25 @@
 
 $ErrorActionPreference = 'Stop'
 
+function Get-RouteText {
+  param([string]$Title, [string]$Body)
+  $literals = '(?s:```.*?```)|`[^`\r\n]*`|「[^」]*」|“[^”]*”|《[^》]*》'
+  return "$Title`n" + ($Body -replace $literals, ' ')
+}
+
 function Resolve-AgentRoute {
-  param([string]$Text, [string]$Target)
+  param([string]$Text)
   $keywords = '前端|页面|界面|样式|布局|排版|配色|视觉|组件|交互|动效|动画|响应式|设计稿|(?<![a-z])(?:UI|UX|CSS|Figma|Tailwind|HTML|Vue|React|SFC)(?![a-z])'
-  if ("$Text $Target" -imatch $keywords) {
+  if ($Text -imatch $keywords) {
     return @{ Agent = 'claude'; Reason = '前端/设计类交给 Claude' }
   }
   return @{ Agent = 'codex'; Reason = '执行类默认 Codex' }
 }
 
 $autoAgent = $Agent -eq 'auto'
+$routeText = Get-RouteText $Title "$Task`n$Target"
 if ($autoAgent) {
-  $route = Resolve-AgentRoute "$Title $Task" $Target
+  $route = Resolve-AgentRoute $routeText
   $Agent = $route.Agent
 } else {
   $route = @{ Agent = $Agent; Reason = "显式指定 $Agent" }
@@ -65,11 +72,11 @@ if (-not $automatic) {
 if ($RouteOnly) { return $Agent }
 
 function Select-TaskModel {
-  param([string]$Text, [string]$LabDir)
-  if ($Text -match '图像|配图|插画|海报|生图|画一张|midjourney|stable diffusion|dall-e') {
+  param([string]$Text, [string]$RouteText, [string]$LabDir)
+  if ($RouteText -match '图像|配图|插画|海报|生图|画一张|midjourney|stable diffusion|dall-e') {
     return @{ Type = '图像任务'; Tier = 'high'; Reason = '图像任务 → high' }
   }
-  if ($Text -match '建库|语料|语料库|数据集|索引|建索引|corpus|dataset|采集|爬取|抓取') {
+  if ($RouteText -match '建库|语料|语料库|数据集|索引|建索引|corpus|dataset|采集|爬取|抓取') {
     return @{ Type = '资料库任务'; Tier = 'mid'; Reason = '资料库/语料任务 → mid' }
   }
 
@@ -130,7 +137,7 @@ if (-not (Test-Path $labDir)) {
 
 $reason = '显式指定模型'
 if ($automatic) {
-  $selection = Select-TaskModel "$Title`n$Task`n$Target`n$Verify" $labDir
+  $selection = Select-TaskModel "$Title`n$Task`n$Target`n$Verify" $routeText $labDir
   $Model = $tiers[$Agent][$selection.Tier]
   $reason = $selection.Reason
   if ($selection.Type) { Write-Output "type: $($selection.Type)" }
@@ -170,9 +177,24 @@ if ($Resume -and $automatic -and -not $PSBoundParameters.ContainsKey('Model')) {
   }
 }
 
+$boundary = @(
+  if ($Target.Trim()) { $Target } else { '- 可改文件：<未指定，请父级确认>' }
+  '- 禁止改：<占位>（只写"只改 Z"不够，必须列禁止列表）'
+) -join "`n"
+$acceptance = $Verify
+if ($Agent -eq 'claude' -and $Verify.Trim()) {
+  Write-Output 'WARN  Claude 只读评审跑不了验收，-Verify 已改写为「父级验收」'
+  $acceptance = "父级验收：$Verify"
+  # Host 会把非空 verify 渲染成 worker 必跑命令。
+  $Verify = ''
+  $dispatchTask = "$Task`n`n$acceptance"
+} else {
+  $dispatchTask = $Task
+}
+
 if ($DryRun) {
   $taskPath = Join-Path $labDir ('TASK-' + [guid]::NewGuid().ToString('N') + '.md')
-  @("# $Title", '', '## 目标', $Task, '', '## 边界', $Target, '', '## 验收', $Verify) |
+  @("# $Title", '', '## 目标', $Task, '', '## 边界', $boundary, '', '## 验收', $acceptance) |
     Set-Content -LiteralPath $taskPath -Encoding UTF8
   Write-Output "DRYRUN agent=$Agent model=$Model perm=$Perm lab=$labDir task=$taskPath"
   Write-Output "route: $($route.Reason)"
@@ -205,9 +227,9 @@ if ($Stage) {
 $body = @{
   lab    = $Lab
   title  = $Title
-  text   = $Task
+  text   = $dispatchTask
   secretVars = $secretNames
-  target = $Target
+  target = $boundary
   cwd    = $Cwd
   verify = $Verify
   agent  = $Agent

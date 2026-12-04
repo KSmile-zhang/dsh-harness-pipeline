@@ -84,6 +84,8 @@ whenToUse: 任何"要动文件 / 要跑命令 / 要读超过 100 行 / 要批量
 3. **各自能自测**：每张单在自己的 lab 里就能跑出绿的验收，不必等别的单落地。
 4. **验收命令互不阻塞**：不抢同一个端口、数据库、模拟器、锁文件或全局缓存目录。
 
+每张并行工单必须写 **“禁止改”清单**。父级在派单前列出其他单的目标文件和容易顺手更新的共同文件（例如 README.md）。只写“只改 Z”会让另一个 worker 顺手改掉 Z 之外的共同文件。
+
 ### 不能并行的典型（改成串行，或拆成两批）
 
 - **语料单依赖代码单的 CLI**：先写的单要给后写的单提供接口。先派代码单，验收绿、接口冻结后，再派语料单去调用它。
@@ -110,7 +112,8 @@ whenToUse: 任何"要动文件 / 要跑命令 / 要读超过 100 行 / 要批量
 
 1. 用 `merge-labs.ps1` 合并（自动断言文件集不相交，见下方「合并两份 lab」）。
 2. 在合并后的目录**重跑完整验收**，不要信 worker 的"全过"自述。
-3. 合并验收绿了，才进入评审检查点（见「评审放在哪个检查点」）。
+3. **MANIFEST 不归因**。它记录 cwd 全量 start/end 差异，共用 cwd 的其他 run 也能贡献改动。
+4. 并行单收尾必须做 **“文档 vs 实现”对账**，逐项核对下方清单后再进入评审。
 
 ### 完整示例：一份 tasks.json + 一条命令
 
@@ -118,9 +121,9 @@ whenToUse: 任何"要动文件 / 要跑命令 / 要读超过 100 行 / 要批量
 
 ```json
 {"tasks":[
-  {"title":"登录界面","task":"只改 src/Login.vue，窄屏下按钮可见。验收：node tests/login-check.mjs 输出 OK。","target":"src/Login.vue","agent":"claude"},
-  {"title":"请求超时","task":"只改 client.py，给请求加 10s 超时。验收：python -m pytest tests/test_client.py 全绿。","target":"client.py","agent":"codex"},
-  {"title":"补使用说明","task":"只改 README.md，补安装命令。验收：命令可原样复制运行。","target":"README.md","agent":"codex"}
+  {"title":"登录界面","task":"禁止改 client.py、README.md。窄屏下按钮可见。父级验收：node tests/login-check.mjs 输出 OK。","target":"src/Login.vue","agent":"claude"},
+  {"title":"请求超时","task":"禁止改 src/Login.vue、README.md。给请求加 10s 超时。验收：python -m pytest tests/test_client.py 全绿。","target":"client.py","agent":"codex"},
+  {"title":"补使用说明","task":"禁止改 src/Login.vue、client.py。补安装命令。验收：命令可原样复制运行。","target":"README.md","agent":"codex"}
 ]}
 ```
 
@@ -141,11 +144,20 @@ whenToUse: 任何"要动文件 / 要跑命令 / 要读超过 100 行 / 要批量
 - 并发 3 时，墙钟 ≈ **最慢一项**，不是三项相加；但 token 与费用是三项相加，并发不省钱，只省时间。
 - 合并与复验是额外的串行成本，别从预算里省掉。
 
+## 合并后对账（merge 查不了语义）
+
+`merge-labs.ps1` 的冲突检查只能断言文件集是否相交。父级必须按合并后的实现完成人工语义对账。
+
+- 对照命令入口、输出字段和实际行数，逐项检查文档里的描述。
+- 重读两份 RESULT，核对另一单是否已改动其中引用的事实。
+- 在合并目录运行文档示例，核对输出能否复现。
+- 对照接口的生产方和消费方，核对两边使用的字段名。
+
 ## 前端 / 设计类任务派给 Claude（完整版）
 
 ### 路由词表（全表）
 
-`-Agent auto` 检查标题、任务正文和 `-Target`，命中以下任一词即路由到 Claude Code（英文忽略大小写）：
+`-Agent auto` 检查标题、任务正文和 `-Target`。正文和目标中的代码块、行内代码以及「」、“”、《》内的文字跳过匹配。以下词命中时路由到 Claude Code（英文忽略大小写）：
 
 页面、界面、UI、UX、样式、CSS、布局、排版、配色、视觉、组件、交互、动效、动画、响应式、设计稿、Figma、Tailwind、HTML、Vue、React、SFC。
 
@@ -180,7 +192,7 @@ whenToUse: 任何"要动文件 / 要跑命令 / 要读超过 100 行 / 要批量
 - **交互态**：可点元素有 `:hover`、`:focus-visible`、`:disabled` 样式，且三者视觉上互不相同。
 - **无障碍**：有 `prefers-reduced-motion` 分支关闭动效；文字对比度 ≥ 4.5:1；仅用键盘（Tab / Enter / Esc）可走完主路径；图片有 `alt`，表单控件有 label。
 - **截图对比**：指定视口宽度截图并与基线对比，差异超阈值要给出说明。截图类交付按「验收阶梯」末段走 GPT 视觉自检 + 人眼终审。
-- 以上尽量写成一个可执行脚本（`-Verify`），用 grep / DOM 断言覆盖能断言的部分。
+- 给 Claude 的工单**不挂 `-Verify`**。只读评审跑不了验收脚本，报告会带“未验收”。父级执行脚本并记录输出。需要 Claude 自测时用 `-Perm workspace`，在正文写明只读检查命令。
 
 ### 与 Codex 的分工
 
