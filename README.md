@@ -42,15 +42,18 @@ skill/harness-pipeline/
   SKILL.md                 给父模型读的操作手册（分流表、工单写法、验收阶梯）
   scripts/delegate.ps1     派单：写 TASK-0N.md → POST 看板 → 起 worker
   scripts/run-agent.mjs    把 codex/claude 的 JSON 流渲染成统一日志 + final.md
-  scripts/wait-run.ps1     阻塞等待一个 run 结束（替代手工轮询）
+  scripts/wait-run.ps1     阻塞等待一个 run 结束；退出前打印 RESULT_JSON（result / verify_ok / turn_failed / turns）
   scripts/merge-labs.ps1   并行 lab 的文件集断言 + overlay + 合并后验收
+  scripts/check-scope.ps1  收单校验：可改清单 vs 实际改动，越界打印 SCOPE_VIOLATION 并 exit 2
   scripts/fanout.ps1       一份任务清单 → 并行派出多个 worker（Codex/Claude 混合）
   templates/verify-template.ps1   通用验收骨架：-SelfTest 最小可失败性、Invoke-Py 保留 stderr、-Scope 分层
   templates/TASK-template-corpus.md  资料库/语料类工单模板（原料清单、库外探针、行数对账）
-  tests/                   八套回归：fanout / selection / template / skill / round2 / doc-review / prereview / docs-followup（共 182 项断言）
+  templates/android/build-android-ecs.sh  在 Linux 构建机打 Android 包（镜像切换、CRLF、软链、内存限制）
+  tests/                   十三套回归：fanout / selection / template / skill / round2 / doc-review / prereview /
+                           docs-followup / delegate / wait-run / scope / android-templates / feedback-1204（共 269 项断言）
   templates/               工单模板、评审 prompt、Android 验收与模拟器脚本
 plugins/harness-board/     跨 harness 看板（DSH 插件）
-docs/                      两份真实项目复盘（八场景插画 / 古文触类旁通）
+docs/                      三份真实项目复盘（八场景插画 / 古文触类旁通 / 19 run 的 duo 复盘）
 ```
 
 ## 快速开始
@@ -101,6 +104,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.dsh\skill
 - **派单前自审**：`fanout.ps1 -PreReview` 先派一个只读 Claude 评审去审计划——目标文件是否两两相交、验收是否可断言、依赖是否合法、是否该拆单；报告里出现「阻断」时 `-PreReviewStrict` 直接 `exit 4`，不合格的计划不浪费 worker 时间。
 - **合并后对账**：`merge-labs.ps1 -DocReview` 在合并完成后自动派只读 Claude 做"文档 vs 实现"对账，产出 `DOC-REVIEW.md`（每条带文件:行号）；`-DocStrict` 时文档缺失直接 `exit 4`。它查的是语义，文件集断言查不了这一层。
 
+还有一套**收单三件套**：
+
+- **产物在哪**：`delegate.ps1` 打印 `ARTIFACT_ROOT` + `COPY_MODE worktree|copy` + `GIT_STATUS` 前 5 行；`<lab>` 与 `<lab>\proj` 各看一次，别在错目录里判"worker 没干活"。
+- **越界没有**：`check-scope.ps1 -Lab <lab> -Task TASK-01.md` 比对可改清单与 `git status` / `MANIFEST`，越界打印 `SCOPE_VIOLATION <path>` 并 `exit 2`（`-WarnOnly` 只看不拦）。
+- **崩过没有**：`wait-run.ps1` 退出前打印 `RESULT_JSON`，`turn_failed=true` 时**不要在同 lab 重派**，新建 lab（`-Lab <lab>-2`）。
+
 ## 实测数据（真实任务）
 
 | 任务 | 结果 |
@@ -115,12 +124,14 @@ Worker 的进程收尾固定约 10s（与沙箱档位无关），所以父侧用
 
 - **Windows 优先**：脚本是 PowerShell，路径按 Windows 写；Linux/macOS 需要改路径与进程终止方式（`taskkill /T` → 进程组）。
 - **需要两个 CLI**：`codex` 与 `claude` 必须各自登录，凭证不进工单（`delegate.ps1 -SecretVar` 会把明文 key 换成环境变量占位）。
-- **视觉类任务**：Claude 只读沙箱看不了图，第 4 级"独立评审"要换成 GPT 视觉自检 + 人眼终审，`SKILL.md` 里写明了。
+- **视觉类任务**：父模型不能读图（`read_image` 会报 "does not declare image input"），看图判断一律派 Claude（`-Perm full` + 工单写"只读，不许改"），父只读结构化结论。
 - **不负责编排云端**：只在单机上派进程，不做分布式调度。
 
 ## 文档
 
 - [`docs/PIPELINE-FEEDBACK.md`](docs/PIPELINE-FEEDBACK.md) —— 从真实项目里回收的 6 条反馈与落地情况（项目细节已泛化）。
+- [`docs/PIPELINE-FEEDBACK-guwen.md`](docs/PIPELINE-FEEDBACK-guwen.md) —— 古文触类旁通项目：并行扇出、前端路由、§13 第二轮并行派单。
+- [`docs/PIPELINE-FEEDBACK-2026-12-04.md`](docs/PIPELINE-FEEDBACK-2026-12-04.md) —— 19 个 run 的复盘：产物根目录、只读评审权限、flaky e2e、越界改文件、`node_modules` 联接、`pkill` 自杀、Android 构建细节。
 
 ## 许可
 

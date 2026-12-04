@@ -255,7 +255,7 @@ whenToUse: 任何"要动文件 / 要跑命令 / 要读超过 100 行 / 要批量
 - **断点**：CSS 含 `@media` 档位，如 `(max-width: 480px)`、`(min-width: 768px)`、`(min-width: 1200px)`；窄屏无横向滚动、按钮可见。
 - **交互态**：可点元素有 `:hover`、`:focus-visible`、`:disabled` 样式，且三者视觉上互不相同。
 - **无障碍**：有 `prefers-reduced-motion` 分支关闭动效；文字对比度 ≥ 4.5:1；仅用键盘（Tab / Enter / Esc）可走完主路径；图片有 `alt`，表单控件有 label。
-- **截图对比**：指定视口宽度截图并与基线对比，差异超阈值要给出说明。截图类交付按「验收阶梯」末段走 GPT 视觉自检 + 人眼终审。
+- **截图对比**：指定视口宽度截图，派 Claude 与基线逐张对比，差异超阈值要给出说明。父级只读结构化结论，按「验收阶梯」安排人眼终审。
 - 给 Claude 的工单**不挂 `-Verify`**。只读评审跑不了验收脚本，报告会带“未验收”。父级执行脚本并记录输出。需要 Claude 自测时用 `-Perm workspace`，在正文写明只读检查命令。
 
 ### 与 Codex 的分工
@@ -352,7 +352,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.dsh\skill
 
 | 参数 | 作用 |
 |---|---|
-| `-Perm read-only\|workspace\|full` | 只读 / 只能改工作目录 / 不沙箱不审批（装依赖、跑网络、改仓库外文件才用 full） |
+| `-Perm read-only\|workspace\|full` | 只读 / 只能改工作目录 / 不沙箱不审批。只读评审需要 `full` 时，工单写明「只读，不许改」 |
 | `-Lab <名字>` | 不给就按时间自动生成 `run-MMdd-HHmm`；**目录不存在会自动创建** |
 | `-Cwd <绝对路径>` | 留空 = 在 lab 副本里跑；填了 = 直接改那个项目 |
 | `-Verify "<命令行>"` | 父预置的验收脚本；会写进 TASK 的「边界」和「验收」，并注明禁止修改脚本本身 |
@@ -369,6 +369,30 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\wait-run.ps1" -Lab 
 
 阻塞到 `runs\<run>.final.md` 或 `.aborted.md` 出现，打印该文件绝对路径并 `exit 0`；超时 `exit 3`；lab 不存在 `exit 2`。父级不必自己轮询，也不会因为空转而烧掉往返。
 
+配套摘要版 `wait-run.ps1` 退出前打印一行 `RESULT_JSON {"final":"<路径>","result":true,"verify_ok":true,"turn_failed":false,"turns":3}`。字段含义如下。
+
+- `result` 表示对应的 `.result.md` 存在且非空。用 `-Path` 时取该目录下最新的 `.result.md`。
+- `verify_ok` 表示日志或 `RESULT.md` 出现 `ALL CHECKS PASSED`、`VERIFY OK` 或 `VERIFY_PASS`。
+- `turn_failed` 表示日志出现 `turn.failed`。
+- `turns` 统计日志中带 `· system` 或 `💬` 的轮次，未识别到时为 0。
+
+### 收单时检查改动范围
+
+| `scripts\check-scope.ps1` 参数 | 用法 |
+|---|---|
+| `-Lab <目录>` | 必填。传本轮的 `ARTIFACT_ROOT`。有 Git 元数据时读取 `git status --porcelain`，否则读取该目录下 `MANIFEST.md` 的「新增」「修改」两节 |
+| `-Task <工单路径>` | 从工单的「可改文件」读取允许清单，与 `-Allowed` 二选一 |
+| `-Allowed "a.ps1;b.ps1"` | 直接指定允许改动的相对路径，以分号分隔 |
+| `-WarnOnly` | 有越界时仍打印路径，退出码为 0 |
+| `-Json` | 另打印一行 `SCOPE_JSON`，含 `ok`、`allowed`、`changed`、`extra` |
+
+```powershell
+.\scripts\check-scope.ps1 -Lab $artifactRoot -Task $taskPath -Json
+.\scripts\check-scope.ps1 -Lab $artifactRoot -Allowed 'a.ps1;b.ps1'
+```
+
+改动在允许范围内时输出 `SCOPE_OK`。越界时逐项输出 `SCOPE_VIOLATION <path>` 并 `exit 2`，缺少可解析的允许清单时 `exit 3`。收单时再将实际改动与工单的禁改清单核对一遍。
+
 ### `-Stage` 为什么必须有
 
 Claude 的只读沙箱策略是"**只能读当前工作目录**"。在 prompt 里写 `C:\dsh-lab\...` 或 `D:\your-project\...` 这类绝对路径，两次读文件都会被拒，评审直接空跑（42 秒白花，还拿不到结论）。
@@ -383,6 +407,35 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.dsh\skill
   -Task "只读。依次读 candidate/TASK-01.md、candidate/RESULT.md、candidate/MANIFEST.md（相对路径，不要用绝对路径）。..." `
   -Agent claude -Perm read-only -WaitSeconds 240
 ```
+
+## 实战规约（2026-12-04 · 一个 19 run 的项目）
+
+- **Codex 崩溃**。同一 lab 曾出现 `turn.failed` 或 `thread not found`，重派会撞上坏掉的会话。
+  直接用新 `-Lab` 派单，旧 lab 留作排查。
+
+- **只读评审**。只读沙箱可能同时拒绝 Bash/Read，实战中 23 秒就失败。
+  用 `-Stage` 把候选放进评审 lab 并列出相对路径，或用 `-Perm full` 并在工单写死「只读，不许改」。
+
+- **产物位置**。派单产物可能落在 `<lab>` 根，也可能落在 `<lab>\proj`。
+  收单先看 delegate 打印的 `ARTIFACT_ROOT` 与 `GIT_STATUS`，再到实际根目录核对改动和验收产物。
+
+- **逐帧移动的 DOM**。3D 跟随的 DOM 每帧更新坐标，`hover()` 和一次性 `boundingBox` 得到的位置会过期。
+  禁用这两种交互方式。每次尝试重新定位并按下后校验状态，状态未达预期时限次重试。
+
+- **工单越界**。只列可改文件容易漏掉公共文件或其他工单的目标。
+  每张工单必须逐项列出禁改清单。收单用 `check-scope.ps1` 比对实际改动与可改文件，再对照禁改清单。
+
+- **依赖目录**。worker 可能用 `node_modules` junction 绕过 `npm ci`。
+  收单用 `Get-Item -LiteralPath (Join-Path $artifactRoot 'node_modules')` 检查 `LinkType` 和 `Target`，核实是否用了外部依赖目录。
+
+- **进程清理**。`pkill -f` 会匹配到包含搜索词的自身命令行。
+  用字符类写法（如以 `[w]orker` 匹配 `worker`），或核对目标进程后按 PID 关闭。
+
+- **视觉评审**。本模型不能读图，截图和视觉差异由 Claude 核对。
+  视觉评审和截图验收必须派 Claude，父级只读包含截图路径、逐项结论和阻断项的结构化结论。
+
+- **构建下载**。构建机首次拉 Gradle/AGP 时，默认源可能造成长时间等待。
+  先测速，慢就换镜像，Gradle 用腾讯镜像，AGP 用阿里镜像。
 
 ## 运行中转向（中途改需求）
 
@@ -451,7 +504,7 @@ worker 是 GPT，能力不弱，**蠢答案通常来自含糊的工单**。一�
 3. **端到端**：模拟器/真机/浏览器跑一遍主路径，哪怕只跑一条
 4. **独立审查**：Claude 只读评审（此时它审的是"已验证过的改动"，不是"纸面改动"）
 
-图像、音频、视频和 UI 截图等不可文本判定的交付，第 4 级独立评审替换为 **GPT 视觉自检 + 人眼终审**。图像与截图逐张核对角色一致性、结构和禁忌项，视频按镜头核对，音轨由终审人试听。跳过纯文本 Claude 评审派单。
+图像、UI 截图和视频画面的第 4 级评审交给能读图的 Claude，再由人眼终审。Claude 逐张或逐镜头核对角色一致性、结构和禁忌项，父级只读结构化结论。音轨由终审人试听。
 
 第 2、3 步失败时**不要进入第 4 步**——先回工单给 Codex 修，再重跑阶梯。
 把 2、3 步的命令写进 TASK 的验收项，让 worker 自己跑；父只看它的输出摘要。

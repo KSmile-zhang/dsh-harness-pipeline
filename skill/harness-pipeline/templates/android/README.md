@@ -47,3 +47,11 @@ powershell -NoProfile -File templates\android\verify.ps1 `
 - 依赖 `android.jar` 存在；找不到就直接报错退出，不会静默通过
 - 不校验资源（`res/`）、清单（`AndroidManifest.xml`）和签名
 - 因此**它只替代"编译能不能过"，不替代"能不能装上真机"**——真机/模拟器验证仍然要放在最终审查之前单独做（见 SKILL.md 的验收阶梯）
+
+## 环境脚本放哪
+
+- `templates\android\` 放 Android 构建和模拟器脚本，`templates\linux\` 放其他 Linux 构建脚本。父级在派单前统一预置进 lab，在 TASK 的「禁止改」列表里逐项列出预置脚本的路径。
+- `pkill -f` 匹配整条命令行。调用它的 shell 命令行也含同一模式时，可能把自己杀掉。用 `pkill -f '[s]etup-android[.]sh'`，或先确认目标 PID 再按 PID 结束进程。
+- 收单时用 `Get-Item <lab>\proj\node_modules | Select-Object LinkType,Target` 检查。worker 可能用 junction 指向已有的依赖目录，绕过 `npm ci`。
+
+在 ECS 上先准备项目所需的 JDK 和 Android SDK，并将 `JAVA_HOME` 和 `ANDROID_HOME`（或 `ANDROID_SDK_ROOT`）设置为绝对路径。用 `bash templates/android/build-android-ecs.sh "$PROJECT_ROOT"` 构建 debug APK。省略项目路径时使用当前目录。

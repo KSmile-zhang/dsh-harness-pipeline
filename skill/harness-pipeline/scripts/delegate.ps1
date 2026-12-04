@@ -20,6 +20,36 @@
 
 $ErrorActionPreference = 'Stop'
 
+function Write-ArtifactGitStatus {
+  param([string]$Root)
+  if (-not (Test-Path -LiteralPath (Join-Path $Root '.git'))) {
+    Write-Output 'GIT_STATUS (not a git repo)'
+    return
+  }
+  if (-not (Get-Command git -CommandType Application -ErrorAction SilentlyContinue)) {
+    Write-Output 'GIT_STATUS (找不到 git)'
+    return
+  }
+
+  # 禁止 git status 刷新索引，避免与正在写入的 worker 争锁。
+  $ErrorActionPreference = 'Continue'
+  $lines = @(& git --no-optional-locks -C $Root status --porcelain 2>$null)
+  if ($LASTEXITCODE -ne 0) {
+    Write-Output 'GIT_STATUS (git status 执行失败)'
+    return
+  }
+  Write-Output "GIT_STATUS $($lines.Count) 个文件"
+  $lines | Select-Object -First 5
+}
+
+function Write-CrashHint {
+  param([string]$LogPath, [string]$LabName)
+  if ($LogPath -and (Test-Path -LiteralPath $LogPath -PathType Leaf) -and
+      (Select-String -LiteralPath $LogPath -Encoding UTF8 -SimpleMatch 'turn.failed' -Quiet -ErrorAction SilentlyContinue)) {
+    Write-Output "HINT 同一 lab 崩溃过，重派请换新 lab（-Lab ${LabName}-2）"
+  }
+}
+
 function Get-RouteText {
   param([string]$Title, [string]$Body)
   $literals = '(?s:```.*?```)|`[^`\r\n]*`|「[^」]*」|“[^”]*”|《[^》]*》'
@@ -70,6 +100,12 @@ if (-not $automatic) {
   }
 }
 if ($RouteOnly) { return $Agent }
+
+$stageEntries = @($Stage -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+if ($Agent -eq 'claude' -and $Perm -eq 'read-only' -and $stageEntries.Count -eq 0) {
+  [Console]::Error.WriteLine('Claude 只读派单缺少 -Stage。请加 -Stage 把要审的东西复制进 lab；或在本机 danger-full-access 下改用 -Perm full，并在工单里写死「只读，不许改」。')
+  exit 2
+}
 
 function Select-TaskModel {
   param([string]$Text, [string]$RouteText, [string]$LabDir)
@@ -203,10 +239,8 @@ if ($DryRun) {
   exit 0
 }
 # --- -Stage：把候选/基线复制进 lab，让只读评审能在 cwd 内读到 ---
-if ($Stage) {
-  foreach ($item in ($Stage -split ';')) {
-    $entry = $item.Trim()
-    if (-not $entry) { continue }
+if ($stageEntries.Count) {
+  foreach ($entry in $stageEntries) {
     $alias = $null
     $source = $entry
     if ($entry -match '^([^=]+)=(.+)$') {
@@ -268,6 +302,17 @@ if (-not $result.run -or -not $result.run.id) {
 }
 
 $run = $result.run
+$artifactDir = if ($run.cwd) { $run.cwd } elseif ($Cwd) { $Cwd } else { $labDir }
+$artifactRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($artifactDir)
+$absoluteLabRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($labRoot)
+# 比较完整目录边界，避免把与 lab 同名前缀的外部目录当成副本。
+$separator = [IO.Path]::DirectorySeparatorChar
+$labPrefix = $absoluteLabRoot.TrimEnd($separator) + $separator
+$copyMode = if (($artifactRoot.TrimEnd($separator) + $separator).StartsWith($labPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+  'copy'
+} else {
+  'worktree'
+}
 if ($switchLine) { Write-Output $switchLine }
 Write-Output ('DELEGATED  ' + $result.promptWritten)
 Write-Output ('run       : ' + $run.id)
@@ -277,8 +322,13 @@ Write-Output ('cwd       : ' + $run.cwd)
 Write-Output ('log       : ' + $run.log)
 Write-Output ('final     : ' + ($run.log -replace '\.log$', '.final.md'))
 Write-Output ('manifest  : ' + (Join-Path $labDir 'MANIFEST.md'))
+Write-Output "ARTIFACT_ROOT $artifactRoot"
+Write-Output "COPY_MODE $copyMode"
 
-if ($WaitSeconds -le 0) { return }
+if ($WaitSeconds -le 0) {
+  Write-ArtifactGitStatus $artifactRoot
+  return
+}
 
 $stateUrl = $base + '/harness-board'
 $fullUrlBase = $base + '/harness-board/full?run=' + $run.id + '&limit=40'
@@ -289,6 +339,8 @@ while ((Get-Date) -lt $deadline) {
   $current = $state.runs | Where-Object { $_.id -eq $run.id }
   if ($current -and $current.status -ne 'running') {
     Write-Output ('status    : ' + $current.status + '  exit=' + $current.exitCode)
+    Write-ArtifactGitStatus $artifactRoot
+    Write-CrashHint $run.log $Lab
     if ($current.summary) { Write-Output ('summary   : ' + $current.summary) }
     # 优先读完整答复文件，日志里的那行是截断过的
     $finalPath = $run.log -replace '\.log$', '.final.md'
@@ -307,4 +359,6 @@ while ((Get-Date) -lt $deadline) {
     return
   }
 }
+Write-ArtifactGitStatus $artifactRoot
+Write-CrashHint $run.log $Lab
 Write-Output 'TIMEOUT: still running; watch it live in the cross-harness board.'
