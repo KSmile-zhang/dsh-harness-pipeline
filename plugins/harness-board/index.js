@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Host half of @local/harness-board.
  *
  * 提供看板需要的只读/可控 HTTP 接口（同源、仅本机、要求自定义请求头）：
@@ -17,9 +17,7 @@ import { execFileSync, spawn } from 'node:child_process'
 export const inject = ['webServer']
 export const name = 'harness-board'
 
-const RUNNER =
-  process.env.DSH_PIPELINE_RUNNER ||
-  path.join(os.homedir(), '.dsh', 'skills', 'harness-pipeline', 'scripts', 'run-agent.mjs')
+const RUNNER = 'C:\\Users\\jason\\.dsh\\skills\\harness-pipeline\\scripts\\run-agent.mjs'
 const MAX_RUNS = 40
 const TAIL_LINES = 60
 
@@ -37,7 +35,7 @@ function resolveInside(root, rel) {
 }
 
 export function apply(ctx, config) {
-  const labRoot = path.resolve(config?.labRoot ?? 'C:\\deepseek\\.dsh\\lab')
+  const labRoot = path.resolve(config?.labRoot ?? 'C:\\dsh-lab')
   const statePath = path.join(labRoot, '.board-state.json')
   const codexModels = config?.codexModels ?? ['gpt-6.2-astra']
   const claudeModels = config?.claudeModels ?? ['claude-sonnet-5-5']
@@ -311,6 +309,7 @@ export function apply(ctx, config) {
       `- agent: ${run.agent} · model: ${run.model || 'native'} · perm: ${run.perm || 'workspace'}`,
       `- 工作目录: ${run.cwd}`,
       `- 工单: ${run.prompt}`,
+      '- 口径: cwd 全量 start/end 差异，不归因到单个 run（并行时另一条 run 的改动也会出现）',
       `- 基线: ${baseline.at}（git: ${baseline.gitHead ?? '非 git 仓库'}）`,
       `- 结束: ${new Date().toISOString()}`,
       `- 统计: 新增 ${added.length} / 修改 ${modified.length} / 删除 ${removed.length}`,

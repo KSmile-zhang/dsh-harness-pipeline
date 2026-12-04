@@ -1,4 +1,4 @@
-﻿# dsh-harness-pipeline
+# dsh-harness-pipeline
 
 **用 DeepSeek Harness（DSH）当统筹层，把编码交给 Codex 的 GPT 执行，把评审交给 Claude Code 的另一个模型家族。**
 
@@ -47,7 +47,7 @@ skill/harness-pipeline/
   scripts/fanout.ps1       一份任务清单 → 并行派出多个 worker（Codex/Claude 混合）
   templates/verify-template.ps1   通用验收骨架：-SelfTest 最小可失败性、Invoke-Py 保留 stderr、-Scope 分层
   templates/TASK-template-corpus.md  资料库/语料类工单模板（原料清单、库外探针、行数对账）
-  tests/                   五套回归：fanout / selection / template / skill / round2（共 130 项断言）
+  tests/                   八套回归：fanout / selection / template / skill / round2 / doc-review / prereview / docs-followup（共 182 项断言）
   templates/               工单模板、评审 prompt、Android 验收与模拟器脚本
 plugins/harness-board/     跨 harness 看板（DSH 插件）
 docs/                      两份真实项目复盘（八场景插画 / 古文触类旁通）
@@ -95,6 +95,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.dsh\skill
 - **按任务路由**：`-Agent auto` 时，前端/设计类任务（页面、界面、样式、布局、组件、动效、响应式、Figma、Tailwind、Vue/React…）路由到 **Claude**，其余交给 **Codex**；显式 `-Agent codex|claude` 永远优先。路由只读**净化后**的标题与正文——引号、「」、《》、反引号、代码块里的领域词（比如数据字段叫「图像与器物」）不参与匹配，不会被误判成图像任务。
 - **并行 + 合并**：两份 lab 各改不同文件时才能并行，`merge-labs.ps1` 会先断言文件集不相交，再 overlay 到第三份 lab 并重跑验收——"各自通过"不等于"合起来通过"。并行单的工单必须写**"禁止改"清单**（只写"只改 Z"会被另一个 worker 顺手改掉共同文件）；`MANIFEST` 是 cwd 全量差异，**不能归因到单个 run**；合并后还要做一次**"文档 vs 实现"对账**——`merge-labs` 只能查文件集，查不了语义。
 - **验收先于执行**：父级先写 `verify.ps1` 并跑一次**红灯基线**（`-SelfTest` 在空实现上必须红），否则无法区分"脚本太严"和"实现太差"；假绿是比 worker 误报更危险的失败。
+
+还有两个"自动化检查点"：
+
+- **派单前自审**：`fanout.ps1 -PreReview` 先派一个只读 Claude 评审去审计划——目标文件是否两两相交、验收是否可断言、依赖是否合法、是否该拆单；报告里出现「阻断」时 `-PreReviewStrict` 直接 `exit 4`，不合格的计划不浪费 worker 时间。
+- **合并后对账**：`merge-labs.ps1 -DocReview` 在合并完成后自动派只读 Claude 做"文档 vs 实现"对账，产出 `DOC-REVIEW.md`（每条带文件:行号）；`-DocStrict` 时文档缺失直接 `exit 4`。它查的是语义，文件集断言查不了这一层。
 
 ## 实测数据（真实任务）
 

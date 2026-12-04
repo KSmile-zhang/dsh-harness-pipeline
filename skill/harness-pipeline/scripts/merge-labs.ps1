@@ -7,7 +7,11 @@
   [string]$Verify = '',
   [string]$VerifyArgs = '',
   # 只检查不落盘
-  [switch]$DryRun
+  [switch]$DryRun,
+  # 合并后执行文档与实现对账
+  [switch]$DocReview,
+  # 文档符号缺失时以退出码 4 失败
+  [switch]$DocStrict
 )
 
 $ErrorActionPreference = 'Stop'
@@ -111,6 +115,111 @@ foreach ($src in $sources) {
     Copy-Item $from $to -Force
     Write-Output ("  + " + $relative + "  (" + $src.Alias + ")")
   }
+}
+
+# --- 文档与实现对账 ---
+if ($DocReview) {
+  $report = Join-Path $Merged 'DOC-REVIEW.md'
+  $files = @(Get-ChildItem -LiteralPath $Merged -Recurse -File | Sort-Object FullName)
+  $docFiles = @($files | Where-Object { $_.Extension -eq '.md' -and $_.FullName -ne $report })
+  $implFiles = @($files | Where-Object {
+      $_.Extension.ToLowerInvariant() -in @('.ps1', '.js', '.mjs', '.py', '.json', '.yml')
+    })
+  $implText = @{}
+  $parameterNames = @{}
+  foreach ($impl in $implFiles) {
+    $implText[$impl.FullName] = [string](Get-Content -LiteralPath $impl.FullName -Raw -Encoding UTF8)
+    if ($impl.Extension -eq '.ps1') {
+      $ast = [System.Management.Automation.Language.Parser]::ParseInput($implText[$impl.FullName], [ref]$null, [ref]$null)
+      foreach ($parameter in $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.ParameterAst] }, $true)) {
+        $parameterNames['-' + $parameter.Name.VariablePath.UserPath] = $true
+      }
+    }
+  }
+  $missingSymbols = @()
+  $missingScripts = @()
+  $numberMismatches = @()
+  $unresolvedNumbers = @()
+  $checked = @()
+  $allImplText = ($implText.Values -join "`n")
+  $implNames = @($implFiles | ForEach-Object { $_.Name.ToLowerInvariant() })
+  $fencePattern = '(?im)^[ \t]{0,3}(?<fence>`{3,}|~{3,})(?<language>[^\r\n]*)\r?\n(?<body>(?s:.*?))^[ \t]{0,3}\k<fence>[`~]*[ \t]*\r?$'
+  $filePattern = '(?i)[\w.-]+\.(?:ps1|js|mjs|py|json|yml)(?![\w.-])'
+
+  foreach ($doc in $docFiles) {
+    $relativeDoc = $doc.FullName.Substring($Merged.Length).TrimStart('\', '/')
+    $text = [string](Get-Content -LiteralPath $doc.FullName -Raw -Encoding UTF8)
+    $prose = [regex]::Replace($text, $fencePattern, '')
+    foreach ($match in [regex]::Matches($prose, '(?<!`)(`+)([^`\s]+)\1(?!`)')) {
+      $symbol = $match.Groups[2].Value
+      if (-not $symbol) { continue }
+      $nameHit = $implNames -contains $symbol.ToLowerInvariant()
+      $textHit = $allImplText.IndexOf($symbol, [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+      if ($nameHit -or $textHit -or $parameterNames.ContainsKey($symbol)) { $checked += "符号 $symbol <- $relativeDoc" }
+      else { $missingSymbols += "$symbol <- $relativeDoc" }
+    }
+    foreach ($block in [regex]::Matches($text, $fencePattern)) {
+      if ($block.Groups['language'].Value.Trim() -notin @('powershell', 'json', 'text')) { continue }
+      $firstLine = ($block.Groups['body'].Value -split '\r?\n', 2)[0]
+      foreach ($fileMatch in [regex]::Matches($firstLine, $filePattern)) {
+        $scriptName = $fileMatch.Value
+        if ($implNames -contains $scriptName.ToLowerInvariant()) { $checked += "脚本 $scriptName <- $relativeDoc" }
+        else { $missingScripts += "$scriptName <- $relativeDoc" }
+      }
+    }
+    foreach ($line in ($prose -split '\r?\n')) {
+      foreach ($number in [regex]::Matches($line, '(?<op>共|≥|>=|不少于|约)?[ \t]*(?<count>[0-9]+)[ \t]*(?<unit>项|条|个|行)(?<files>[ \t]*实现文件)?')) {
+        $claim = $number.Value.Trim()
+        $written = 0L
+        $actual = $null
+        if ($number.Groups['files'].Success -and $number.Groups['unit'].Value -in @('个', '项')) {
+          $actual = $implFiles.Count
+        } else {
+          $names = @([regex]::Matches($line, $filePattern) | ForEach-Object { $_.Value } | Sort-Object -Unique)
+          if ($names.Count -eq 1) {
+            $targets = @($implFiles | Where-Object { $_.Name -eq $names[0] })
+            if ($targets.Count -eq 1) {
+              $target = $targets[0]
+              if ($number.Groups['unit'].Value -eq '行') {
+                $actual = @(Get-Content -LiteralPath $target.FullName -Encoding UTF8).Count
+              } elseif ($target.Extension -eq '.json' -and $implText[$target.FullName].TrimStart().StartsWith('[')) {
+                try {
+                  $items = ConvertFrom-Json -InputObject ('{"items":' + $implText[$target.FullName] + '}')
+                  $actual = $items.items.Count
+                } catch {
+                  # 无法解析的 JSON 留给人工判断
+                }
+              }
+            }
+          }
+        }
+        $op = $number.Groups['op'].Value
+        if ($null -eq $actual -or $op -eq '约' -or -not [long]::TryParse($number.Groups['count'].Value, [ref]$written)) {
+          $unresolvedNumbers += "$claim <- $relativeDoc（待人工判断）"
+        } elseif ($written -eq $actual -or ($op -in @('≥', '>=', '不少于') -and $actual -ge $written)) {
+          $checked += "数字 $claim vs $actual <- $relativeDoc"
+        } else {
+          $numberMismatches += "$claim vs $actual <- $relativeDoc"
+        }
+      }
+    }
+  }
+
+  $reportLines = @('# 文档对账报告', '', '## 符号缺失')
+  if ($missingSymbols.Count) { $reportLines += ($missingSymbols | ForEach-Object { "- $_" }) } else { $reportLines += '- 无' }
+  $reportLines += @('', '## 脚本缺失')
+  if ($missingScripts.Count) { $reportLines += ($missingScripts | ForEach-Object { "- $_" }) } else { $reportLines += '- 无' }
+  $reportLines += @('', '## 数字对不上')
+  $numberFindings = $numberMismatches + $unresolvedNumbers
+  if ($numberFindings.Count) { $reportLines += ($numberFindings | ForEach-Object { "- $_" }) } else { $reportLines += '- 无' }
+  $reportLines += @('', '## 已核对')
+  if ($checked.Count) { $reportLines += ($checked | Select-Object -First 20 | ForEach-Object { "- $_" }) } else { $reportLines += '- 无' }
+  [System.IO.File]::WriteAllLines($report, $reportLines, (New-Object System.Text.UTF8Encoding($true)))
+  foreach ($item in $missingSymbols) { Write-Output ("DOC_SYMBOL_MISSING " + $item) }
+  foreach ($item in $missingScripts) { Write-Output ("DOC_FILE_MISSING   " + $item) }
+  foreach ($item in $numberMismatches) { Write-Output ("DOC_NUMBER_MISMATCH " + $item) }
+  if ($missingSymbols.Count -eq 0 -and $missingScripts.Count -eq 0 -and $numberMismatches.Count -eq 0) { Write-Output 'DOC_REVIEW_OK' }
+  if ($DocStrict -and $missingSymbols.Count -gt 0) { exit 4 }
 }
 
 # --- 合并后验收 ---

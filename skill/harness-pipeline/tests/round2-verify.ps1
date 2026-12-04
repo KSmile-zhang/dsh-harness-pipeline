@@ -55,13 +55,27 @@ try {
     Check 'MANIFEST 文件头口径' (($manifest -split '(?m)^## ',2)[0].Contains($scope))
   } else {
     # 离线验收直接检查 Host 的 MANIFEST 头模板。可传入新生成的文件复核。
-    $hostPath = Join-Path (Split-Path (Split-Path $root)) 'plugins\harness-board\index.js'
+    # Host 插件可能在 ~\.dsh\plugins、<仓库>\plugins，或 DSH 主目录下；
+    # 从 skill 目录向上找 6 层，逐层试 <祖先>\.dsh\plugins\harness-board\index.js。
+    $candidates = @(
+      (Join-Path $env:USERPROFILE '.dsh\plugins\harness-board\index.js'),
+      (Join-Path (Split-Path (Split-Path $root)) 'plugins\harness-board\index.js')
+    )
+    $probe = $root
+    for ($i = 0; $i -lt 6 -and $probe; $i++) {
+      $probe = Split-Path $probe -Parent
+      if (-not $probe) { break }
+      $candidates += (Join-Path $probe '.dsh\plugins\harness-board\index.js')
+    }
+    $hostPath = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
     $header = ''
-    if (Test-Path -LiteralPath $hostPath) {
+    if ($hostPath) {
       $source = Get-Content -LiteralPath $hostPath -Raw -Encoding UTF8
       $header = [regex]::Match($source, '(?s)`# MANIFEST · .*?(?=## 新增)').Value
+      Check 'Host writeManifest 文件头口径' ($header.Contains($scope))
+    } else {
+      Write-Output '  SKIP  Host writeManifest 文件头口径（本机未安装 harness-board 插件，且仓库未带 plugins\）'
     }
-    Check 'Host writeManifest 文件头口径' ($header.Contains($scope))
   }
 } finally {
   $env:DSH_LAB_ROOT = $previousRoot

@@ -3,7 +3,10 @@
   [ValidateRange(1, 2147483647)][int]$MaxParallel = 4,
   [ValidateRange(0, 2147483647)][int]$WaitSeconds = 1800,
   [string]$LabPrefix = 'fan',
-  [switch]$DryRun
+  [switch]$DryRun,
+  [switch]$PreReview,
+  [ValidateRange(1, 2147483647)][int]$PreReviewTimeout = 600,
+  [switch]$PreReviewStrict
 )
 
 $ErrorActionPreference = 'Stop'
@@ -11,9 +14,13 @@ $delegate = Join-Path $PSScriptRoot 'delegate.ps1'
 $root = if ($env:DSH_LAB_ROOT) { $env:DSH_LAB_ROOT } else { 'C:\deepseek\.dsh\lab' }
 $rows = New-Object System.Collections.ArrayList
 $labs = @{}
+$tasksPath = ''
 try {
   $json = $Tasks.Trim()
-  if ($json -notmatch '^[\[{]') { $json = [IO.File]::ReadAllText((Get-Item -LiteralPath $Tasks).FullName) }
+  if ($json -notmatch '^[\[{]') {
+    $tasksPath = (Get-Item -LiteralPath $Tasks).FullName
+    $json = [IO.File]::ReadAllText($tasksPath)
+  }
   $inputObject = ConvertFrom-Json -InputObject $json
   if ($json.TrimStart().StartsWith('{')) { $inputObject = $inputObject.tasks }
   if ($inputObject -isnot [array]) { throw '需要任务数组或含 tasks 数组的对象' }
@@ -50,6 +57,72 @@ try {
 } catch {
   [Console]::Error.WriteLine("JSON 任务清单解析失败：$($_.Exception.Message)")
   exit 1
+}
+
+if ($PreReview) {
+  if ($DryRun) {
+    Write-Output "PREREVIEW PLAN agent=claude perm=read-only stage=tasks.json timeout=$PreReviewTimeout"
+  } else {
+    $reviewRoot = [IO.Directory]::CreateDirectory($root).FullName
+    $reviewRuns = [IO.Directory]::CreateDirectory((Join-Path $reviewRoot 'runs')).FullName
+    $reviewLab = 'prereview-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + ([guid]::NewGuid().ToString('N').Substring(0, 8))
+    $reviewSource = $tasksPath
+    $temporarySource = $false
+    if (-not $reviewSource) {
+      $reviewSource = [IO.Path]::GetTempFileName()
+      [IO.File]::WriteAllText($reviewSource, $json, (New-Object Text.UTF8Encoding($false)))
+      $temporarySource = $true
+    }
+    $reviewParams = @{
+      Title = '评审检查点 A'
+      Task = '请审阅相对路径 tasks.json 中的计划。检查每项 target 是否两两相交、验收是否可断言、依赖是否合法、是否需要拆单。请给出明确结论 PASS 或 阻断，并列出依据。'
+      Agent = 'claude'; Perm = 'read-only'; Lab = $reviewLab
+      Stage = ('tasks.json=' + $reviewSource); WaitSeconds = $PreReviewTimeout
+    }
+    $reviewOutput = @()
+    $reviewText = ''
+    $reviewFailed = $false
+    try {
+      if ($env:DSH_PREREVIEW_FAKE) {
+        $reviewText = $env:DSH_PREREVIEW_FAKE
+      } else {
+        $reviewOutput = @(& $delegate @reviewParams 2>&1)
+        $reviewText = ($reviewOutput -join "`n")
+        $finalLine = $reviewOutput | Where-Object { $_ -match '^final\s+:\s+(\S+)' } | Select-Object -First 1
+        if ($finalLine -and $Matches[1] -and (Test-Path -LiteralPath $Matches[1])) {
+          $reviewText += "`n" + [IO.File]::ReadAllText($Matches[1])
+        }
+      }
+    } catch {
+      $reviewFailed = $true
+      $reviewText = $_.Exception.Message
+    } finally {
+      if ($temporarySource) { Remove-Item -LiteralPath $reviewSource -Force -ErrorAction SilentlyContinue }
+    }
+    $blocked = $reviewFailed -or ($reviewText -match '(?i)阻断|\bBLOCK\b|TIMEOUT:\s*still running')
+    $state = if ($blocked) { 'blocked' } else { 'pass' }
+    while ($true) {
+      $report = Join-Path $reviewRuns ("prereview-{0}.md" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+      try { $reportStream = [IO.File]::Open($report, 'CreateNew', 'Write', 'None'); break }
+      catch [IO.IOException] {
+        if (-not [IO.File]::Exists($report)) { throw }
+        Start-Sleep -Milliseconds 250
+      }
+    }
+    $reportBody = @(
+      '# 评审检查点 A'
+      ''
+      "结论：$state"
+      "评审 lab：$reviewLab"
+      ''
+      '## 评审输出'
+      $reviewText
+    ) -join "`n"
+    $reportWriter = New-Object IO.StreamWriter($reportStream, (New-Object Text.UTF8Encoding($true)))
+    try { $reportWriter.Write($reportBody) } finally { $reportWriter.Dispose() }
+    Write-Output "PREREVIEW $state $report"
+    if ($blocked -and $PreReviewStrict) { exit 4 }
+  }
 }
 
 for ($i = 0; $i -lt $rows.Count; $i++) {
