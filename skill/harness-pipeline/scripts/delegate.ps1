@@ -1,7 +1,7 @@
 ﻿param(
   [Parameter(Mandatory = $true)][string]$Title,
   [Parameter(Mandatory = $true)][string]$Task,
-  [ValidateSet('codex', 'claude')][string]$Agent = 'codex',
+  [ValidateSet('codex', 'claude', 'auto')][string]$Agent = 'auto',
   [string]$Lab = '',
   [string]$Target = '',
   [string]$Cwd = '',
@@ -13,10 +13,29 @@
   [string]$Stage = '',
   [string]$Resume = '',
   [int]$WaitSeconds = 0,
-  [string]$SecretVar = ''
+  [string]$SecretVar = '',
+  [switch]$DryRun,
+  [switch]$RouteOnly
 )
 
 $ErrorActionPreference = 'Stop'
+
+function Resolve-AgentRoute {
+  param([string]$Text, [string]$Target)
+  $keywords = '前端|页面|界面|样式|布局|排版|配色|视觉|组件|交互|动效|动画|响应式|设计稿|(?<![a-z])(?:UI|UX|CSS|Figma|Tailwind|HTML|Vue|React|SFC)(?![a-z])'
+  if ("$Text $Target" -imatch $keywords) {
+    return @{ Agent = 'claude'; Reason = '前端/设计类交给 Claude' }
+  }
+  return @{ Agent = 'codex'; Reason = '执行类默认 Codex' }
+}
+
+if ($Agent -eq 'auto') {
+  $route = Resolve-AgentRoute "$Title $Task" $Target
+  $Agent = $route.Agent
+} else {
+  $route = @{ Agent = $Agent; Reason = "显式指定 $Agent" }
+}
+if ($RouteOnly) { return $route.Agent }
 
 $keyPattern = 'sk-[A-Za-z0-9_-]{8,}'
 $secretNames = @()
@@ -39,10 +58,12 @@ if ($Task -cmatch $keyPattern) {
 
 $labRoot = if ($env:DSH_LAB_ROOT) { $env:DSH_LAB_ROOT } else { 'C:\deepseek\.dsh\lab' }
 $portFile = Join-Path $labRoot '.board-port'
-if (-not (Test-Path $portFile)) { throw "找不到看板端口文件：$portFile（DSH 启动过、且打开过一次看板后才会写入）" }
-$port = (Get-Content $portFile -Raw).Trim()
-if (-not $port) { throw '看板端口为空：先打开一次跨 harness 看板，让 Host 写入端口' }
-$base = 'http://127.0.0.1:' + $port
+if (-not $DryRun) {
+  if (-not (Test-Path $portFile)) { throw "找不到看板端口文件：$portFile（DSH 启动过、且打开过一次看板后才会写入）" }
+  $port = (Get-Content $portFile -Raw).Trim()
+  if (-not $port) { throw '看板端口为空：先打开一次跨 harness 看板，让 Host 写入端口' }
+  $base = 'http://127.0.0.1:' + $port
+}
 
 # --- lab 名：没给就按时间生成一个 ---
 if (-not $Lab) { $Lab = 'run-' + (Get-Date -Format 'MMdd-HHmm') }
@@ -52,6 +73,14 @@ if (-not (Test-Path $labDir)) {
   Write-Output ("lab created : " + $labDir)
 }
 
+if ($DryRun) {
+  $taskPath = Join-Path $labDir ('TASK-' + [guid]::NewGuid().ToString('N') + '.md')
+  @("# $Title", '', '## 目标', $Task, '', '## 边界', $Target, '', '## 验收', $Verify) |
+    Set-Content -LiteralPath $taskPath -Encoding UTF8
+  Write-Output "DRYRUN agent=$Agent model=$Model perm=$Perm lab=$labDir task=$taskPath"
+  Write-Output "route: $($route.Reason)"
+  exit 0
+}
 # --- -Stage：把候选/基线复制进 lab，让只读评审能在 cwd 内读到 ---
 if ($Stage) {
   foreach ($item in ($Stage -split ';')) {

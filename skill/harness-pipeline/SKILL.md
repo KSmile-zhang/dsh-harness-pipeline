@@ -1,6 +1,6 @@
 ﻿---
 name: harness-pipeline
-description: 跨 harness 流水线：DeepSeek Harness 只负责派单/统筹/验收，所有核心工作（读代码、写代码、跑命令、跑测试、批量测量、环境排障）交给 Codex 的 GPT 执行，Claude Code 只读评审，全过程以 DSH 后台 job 实时流式呈现。当任务需要真实修改代码、批量执行、或需要独立评审，或用户说"让 codex 写、claude 审""用流水线做""你只管派单"时使用。
+description: 跨 harness 流水线：DeepSeek Harness 负责派单、统筹和验收。前端和设计任务默认交给 Claude Code，其他执行任务交给 Codex，独立评审可指定 Claude 只读。适用于修改代码、批量执行和独立评审，过程在 DSH 看板实时呈现。
 whenToUse: 任何"要动文件 / 要跑命令 / 要读超过 100 行 / 要批量测量"的任务。只有在纯问答、需求澄清、看一两行代码、做最终裁决时，才由本 agent 自己做。
 ---
 
@@ -9,7 +9,7 @@ whenToUse: 任何"要动文件 / 要跑命令 / 要读超过 100 行 / 要批量
 三个 harness 之间**唯一可靠的共享状态是文件系统**，所以协作全靠落盘契约：
 `TASK.md`（父写）→ `RESULT.md`（Codex 写）→ 评审输出（Claude 写）→ 验收（父决定）。
 
-## 第一原则：核心工作全部由 GPT 做
+## 第一原则：核心工作派给 worker
 
 本 agent（DeepSeek）是**沟通与决策层**，不是执行层。判断口诀：
 
@@ -20,7 +20,7 @@ whenToUse: 任何"要动文件 / 要跑命令 / 要读超过 100 行 / 要批量
 
 | 场景 | 派给谁 |
 |---|---|
-| 写代码 / 改代码 / 重构 / 修 bug | Codex |
+| 写代码 / 改代码 / 重构 / 修 bug | 自动路由，前端和设计交给 Claude，其余交给 Codex |
 | 跑测试、跑构建、跑 lint | Codex |
 | **跑基线、跑横评、批量测量、扫目录、统计代码量** | Codex（`-Perm full`） |
 | 装依赖、配环境、排环境故障（模拟器、SDK、网络） | Codex（`-Perm full`） |
@@ -59,12 +59,38 @@ whenToUse: 任何"要动文件 / 要跑命令 / 要读超过 100 行 / 要批量
 | 角色 | 谁 | 模型 | 权限 | 红线 |
 |---|---|---|---|---|
 | 派单/统筹/验收 | 本 agent（DeepSeek） | 会话模型 | 全权限 | **最终裁决权只在这里**；自己不写实现代码 |
-| 执行 | Codex | auto 或指定 | workspace（默认） | 只能改工单列出的文件，不许碰原件 |
+| 执行 | Codex 或 Claude Code | auto 或指定 | workspace（默认） | 只能改工单列出的文件，不许碰原件 |
 | 审查 | Claude Code | auto 或指定 | read-only | 不许改文件；结论必须三态 |
 
 - **绝不在原件上跑**：默认在 lab 副本里跑；要改真项目就显式给 `-Cwd`，并且先确认它不是你正在用的分支
 - **每张工单必须自带验收标准**，否则回来的东西无法判对错
 - 两个 worker 并行时**必须分不同 lab**，并且工单里写死各自可改的文件集，保证不相交
+
+## 什么时候用哪个 agent
+
+默认的 `-Agent auto` 会检查标题、任务正文和 `-Target`。这条流水线把前端和设计任务交给 Claude Code，因为团队在这类工作上更看重 Claude 相对 GPT 的前端设计表现。命中以下任一词即选 Claude，其余执行任务默认交给 Codex。
+
+判定词表包括前端、页面、界面、UI、UX、样式、CSS、布局、排版、配色、视觉、组件、交互、动效、动画、响应式、设计稿、Figma、Tailwind、HTML、Vue、React、SFC。英文忽略大小写。用 `-Agent codex` 或 `-Agent claude` 可直接指定 worker；独立评审用 `-Agent claude -Perm read-only`。给 delegate 加 `-DryRun` 会在 lab 写 TASK 并显示路由理由。
+
+## 并行扇出
+
+在 skill 目录执行以下 PowerShell。每项写清可改文件和验收标准。
+
+```powershell
+$tasks = @'
+[
+  {"title":"登录界面","task":"仅改 Login.vue，调整响应式布局。验收：窄屏按钮可见。","target":"src/Login.vue"},
+  {"title":"请求超时","task":"仅改 client.py，给请求加超时。验收：超时测试通过。","target":"client.py"},
+  {"title":"补使用说明","task":"仅改 README.md，补安装命令。验收：示例可运行。","agent":"codex"}
+]
+'@
+.\scripts\fanout.ps1 -Tasks $tasks -LabPrefix release1 -MaxParallel 2 -DryRun
+.\scripts\fanout.ps1 -Tasks $tasks -LabPrefix release1 -MaxParallel 2 -WaitSeconds 1800
+```
+
+`-Tasks` 也接受 UTF-8 JSON 文件路径和 `{"tasks":[...]}` 包装。每项必填 `title`、`task`，可选 `target`、`agent`、`perm`、`model`、`verify`、`lab`。同批任务使用独立 lab，同时运行的不同批次请指定不同前缀或 lab。资源紧张时从 1–2 个并发开始，配额充足时用默认值 4。
+
+从 lab 根目录的 `runs\fanout-yyyyMMdd-HHmmss.md` 查看逐项结论和最终答复路径。超时退出码为 3，已启动的 worker 可在看板继续查看。扇出完成后，必须用 `merge-labs.ps1` 合并各 lab 的改动并复验，命令见下方「合并两份 lab」。
 
 ## 快速派单
 

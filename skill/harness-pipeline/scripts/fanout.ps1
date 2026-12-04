@@ -1,0 +1,143 @@
+﻿param(
+  [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Tasks,
+  [ValidateRange(1, 2147483647)][int]$MaxParallel = 4,
+  [ValidateRange(0, 2147483647)][int]$WaitSeconds = 1800,
+  [string]$LabPrefix = 'fan',
+  [switch]$DryRun
+)
+
+$ErrorActionPreference = 'Stop'
+$delegate = Join-Path $PSScriptRoot 'delegate.ps1'
+$root = if ($env:DSH_LAB_ROOT) { $env:DSH_LAB_ROOT } else { 'C:\deepseek\.dsh\lab' }
+$rows = New-Object System.Collections.ArrayList
+$labs = @{}
+try {
+  $json = $Tasks.Trim()
+  if ($json -notmatch '^[\[{]') { $json = [IO.File]::ReadAllText((Get-Item -LiteralPath $Tasks).FullName) }
+  $inputObject = ConvertFrom-Json -InputObject $json
+  if ($json.TrimStart().StartsWith('{')) { $inputObject = $inputObject.tasks }
+  if ($inputObject -isnot [array]) { throw '需要任务数组或含 tasks 数组的对象' }
+  foreach ($item in $inputObject) {
+    $n = $rows.Count + 1
+    foreach ($name in 'title','task') {
+      if ($item.$name -isnot [string] -or [string]::IsNullOrWhiteSpace($item.$name)) {
+        throw "第 $n 项需要非空字符串 $name"
+      }
+    }
+    $slug = ($item.title -replace '[^\p{L}\p{Nd}]+','-').Trim('-')
+    if (-not $slug) { $slug = [string]$n }
+    $slug = $slug.Substring(0, [Math]::Min(40, $slug.Length))
+    $lab = '{0}-{1:D2}-{2}' -f $LabPrefix, $n, $slug
+    if ($item.lab) { $lab = $item.lab }
+    if ($lab -isnot [string] -or $lab.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0 -or
+        $lab -match '[. ]$' -or $lab -match '^(runs$|(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$))' -or $labs.ContainsKey($lab)) {
+      throw "第 $n 项 lab 名无效或重复：$lab"
+    }
+    $labs[$lab] = $true
+    $params = @{ Title = $item.title; Task = $item.task; Lab = $lab; WaitSeconds = 0; Model = 'auto' }
+    foreach ($name in 'target','agent','perm','model','verify') {
+      if ($null -ne $item.$name) {
+        if ($item.$name -isnot [string]) { throw "第 $n 项 $name 必须是字符串" }
+        $params[$name] = $item.$name
+      }
+    }
+    $agent = & $delegate @params -RouteOnly
+    [void]$rows.Add([pscustomobject]@{
+      Params = $params; Lab = Join-Path $root $lab; Agent = $agent; Model = $params.Model
+      Status = '未派单'; Run = ''; Final = ''; Summary = ''
+    })
+  }
+} catch {
+  [Console]::Error.WriteLine("JSON 任务清单解析失败：$($_.Exception.Message)")
+  exit 1
+}
+
+for ($i = 0; $i -lt $rows.Count; $i++) {
+  $row = $rows[$i]
+  $params = $row.Params
+  if ($DryRun) {
+    & $delegate @params -DryRun | Out-Null
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  }
+  $title = $params.Title -replace '[\r\n]+', ' '
+  Write-Output "PLAN $($i + 1) agent=$($row.Agent) lab=$($row.Lab) title=$title"
+}
+if ($DryRun) { Write-Output "PLAN_TOTAL $($rows.Count)"; exit 0 }
+
+$active = New-Object System.Collections.ArrayList
+$next = 0
+$code = 0
+$dispatchFailed = $false
+$deadline = [DateTime]::UtcNow.AddSeconds($WaitSeconds)
+while ($active.Count -or ($next -lt $rows.Count -and -not $dispatchFailed)) {
+  foreach ($row in $active.ToArray()) {
+    foreach ($suffix in 'aborted','final') {
+      $path = Join-Path $row.Lab "runs\$($row.Run).$suffix.md"
+      if ([IO.File]::Exists($path)) {
+        $summary = ([IO.File]::ReadAllText($path) -replace '\s+', ' ').Trim()
+        $row.Summary = $summary.Substring(0, [Math]::Min(120, $summary.Length))
+        $row.Final = $path
+        $row.Status = $suffix
+        if ($suffix -eq 'aborted') { $code = 1 }
+        $active.Remove($row)
+        break
+      }
+    }
+  }
+  if (-not $active.Count -and ($next -eq $rows.Count -or $dispatchFailed)) { break }
+  if ([DateTime]::UtcNow -ge $deadline) {
+    foreach ($row in $active) { $row.Status = '等待超时' }
+    $code = 3
+    break
+  }
+  if ($dispatchFailed -or $next -ge $rows.Count -or $active.Count -ge $MaxParallel) {
+    Start-Sleep -Milliseconds 250
+    continue
+  }
+  $row = $rows[$next]
+  $next++
+  $params = $row.Params
+  try {
+    $output = & $delegate @params
+    foreach ($line in $output) {
+      if ($line -match '^run\s+: (\S+)\s*$') { $row.Run = $Matches[1] }
+      if ($line -match '^agent\s+: (\S+)  model=(.*?)  perm=') {
+        $row.Agent = $Matches[1]
+        $row.Model = $Matches[2]
+      }
+    }
+    if (-not $row.Run) { throw 'delegate 未返回 run id' }
+    $row.Status = '运行中'
+    [void]$active.Add($row)
+  } catch {
+    $row.Status = '派单失败'
+    $row.Summary = $_.Exception.Message
+    # 响应丢失时 worker 可能已经启动，停止补单以维持并发上限。
+    $dispatchFailed = $true
+    $code = 1
+  }
+}
+
+$table = @(
+  'lab | agent | model | 状态 | 结论前 120 字 | final 路径'
+  '--- | --- | --- | --- | --- | ---'
+  foreach ($row in $rows) {
+    ($row.Lab, $row.Agent, $row.Model, $row.Status, $row.Summary, $row.Final |
+      ForEach-Object { ($_ -replace '[\r\n]+',' ') -replace '\|','\|' }) -join ' | '
+  }
+)
+$dir = [IO.Directory]::CreateDirectory((Join-Path $root 'runs'))
+# 独占创建，避免同一秒内的另一次扇出覆盖报告。
+while ($true) {
+  $report = Join-Path $dir.FullName ("fanout-{0:yyyyMMdd-HHmmss}.md" -f (Get-Date))
+  try { $stream = [IO.File]::Open($report, 'CreateNew', 'Write', 'None'); break }
+  catch [IO.IOException] {
+    if (-not [IO.File]::Exists($report)) { throw }
+    Start-Sleep -Milliseconds 250
+  }
+}
+$writer = New-Object IO.StreamWriter($stream, [Text.Encoding]::UTF8)
+try { foreach ($line in $table) { $writer.WriteLine($line) } } finally { $writer.Dispose() }
+$table
+Write-Output "PLAN_TOTAL $($rows.Count)"
+exit $code

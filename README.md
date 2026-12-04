@@ -32,7 +32,7 @@
 |---|---|---|
 | 父（统筹） | DSH 主会话 + `skill/harness-pipeline/` | 拆单、写验收、派单、合并、最终裁决 |
 | 执行 | Codex CLI（`gpt-6.2-astra` 等） | 读写文件、跑命令、跑测试、自检 |
-| 评审 | Claude Code CLI（sonnet/haiku/opus） | 只读评审、挑错、A/B 对比 |
+| 设计 | Claude Code CLI（`claude-sonnet-5-5`） | 前端/UI/交互实现，可写；只读时做评审、挑错、A/B 对比 |
 | 看板 | `plugins/harness-board/` | DSH 右栏实时显示每次运行的过程、模型、权限、轮次 |
 
 ## 目录结构
@@ -44,6 +44,8 @@ skill/harness-pipeline/
   scripts/run-agent.mjs    把 codex/claude 的 JSON 流渲染成统一日志 + final.md
   scripts/wait-run.ps1     阻塞等待一个 run 结束（替代手工轮询）
   scripts/merge-labs.ps1   并行 lab 的文件集断言 + overlay + 合并后验收
+  scripts/fanout.ps1       一份任务清单 → 并行派出多个 worker（Codex/Claude 混合）
+  tests/fanout-verify.ps1  扇出与路由的回归验收（24 项）
   templates/               工单模板、评审 prompt、Android 验收与模拟器脚本
 plugins/harness-board/     跨 harness 看板（DSH 插件）
 docs/                      从真实项目回收的改进清单
@@ -67,10 +69,28 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.dsh\skill
 
 lab 目录默认是 `C:\deepseek\.dsh\lab`，可用 `$env:DSH_LAB_ROOT` 覆盖。
 
-## 三个核心机制
+4. **一次派一队**（每项独立 lab，并行跑完再汇总）：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.dsh\skills\harness-pipeline\scripts\fanout.ps1" `
+  -Tasks .\tasks.json -MaxParallel 3 -WaitSeconds 1800
+```
+
+```json
+[
+  { "title": "接口加超时", "task": "给 requests 调用加 10s 超时和一次重试。验收：单测覆盖超时分支。" },
+  { "title": "详情页样式", "task": "详情页的版式、字号、间距按设计稿重做，响应式两档。验收：截图对比。" },
+  { "title": "补 README", "task": "给 scripts 目录补一份 README。验收：文件存在且含用法。", "agent": "claude" }
+]
+```
+
+`agent` 不写时按任务内容自动路由（见下）。
+
+## 四个核心机制
 
 - **TASK 就是工单**：`TASK-0N.md` 落盘，看板按 lab/轮次聚合，返工也是新工单（`TASK-02.md`），历史不会丢。
 - **权限三档**：`read-only` / `workspace` / `full`，分别映射到两家 CLI 的原生沙箱参数；`full` 只在装依赖、访问网络、改仓库外文件时用。
+- **按任务路由**：`-Agent auto` 时，前端/设计类任务（页面、界面、样式、布局、组件、动效、响应式、Figma、Tailwind、Vue/React…）路由到 **Claude**，其余交给 **Codex**；显式 `-Agent codex|claude` 永远优先，不会被覆盖。
 - **并行 + 合并**：两份 lab 各改不同文件时才能并行，`merge-labs.ps1` 会先断言文件集不相交，再 overlay 到第三份 lab 并重跑验收——"各自通过"不等于"合起来通过"。
 
 ## 实测数据（真实任务）
