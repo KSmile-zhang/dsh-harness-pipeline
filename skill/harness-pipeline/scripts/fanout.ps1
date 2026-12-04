@@ -78,6 +78,8 @@ if ($PreReview) {
       Task = '请审阅相对路径 tasks.json 中的计划。检查每项 target 是否两两相交、验收是否可断言、依赖是否合法、是否需要拆单。请给出明确结论 PASS 或 阻断，并列出依据。'
       Agent = 'claude'; Perm = 'read-only'; Lab = $reviewLab
       Stage = ('tasks.json=' + $reviewSource); WaitSeconds = $PreReviewTimeout
+      # 预审是"挑错"，别让 auto 选型降到 haiku：默认真用 sonnet
+      Model = $(if ($env:DSH_PREREVIEW_MODEL) { $env:DSH_PREREVIEW_MODEL } else { 'sonnet-5-5' })
     }
     $reviewOutput = @()
     $reviewText = ''
