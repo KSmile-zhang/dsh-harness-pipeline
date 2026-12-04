@@ -66,7 +66,7 @@ if (-not $DryRun) {
 }
 
 # --- lab 名：没给就按时间生成一个 ---
-if (-not $Lab) { $Lab = 'run-' + (Get-Date -Format 'MMdd-HHmm') }
+if (-not $Lab) { $Lab = 'run-' + (Get-Date -Format 'MMdd-HHmmss') }
 $labDir = Join-Path $labRoot $Lab
 if (-not (Test-Path $labDir)) {
   New-Item -ItemType Directory -Force -Path $labDir | Out-Null
