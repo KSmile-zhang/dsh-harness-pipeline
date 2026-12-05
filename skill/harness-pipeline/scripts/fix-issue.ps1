@@ -1,8 +1,10 @@
 ﻿param(
-  [Parameter(Mandatory = $true)][ValidateRange(1, 2147483647)][int]$Issue,
+  [Parameter(Mandatory = $true, ParameterSetName = 'Explicit')][ValidateRange(1, 2147483647)][int]$Issue,
+  [Parameter(Mandatory = $true, ParameterSetName = 'Auto')][switch]$Auto,
   [string]$Repo = 'KSmile-zhang/dsh-harness-pipeline',
   [string]$Perm = 'full',
   [string]$Model = 'auto',
+  [string]$RequireLabel = '',
   [switch]$DryRun,
   [switch]$Force,
   [switch]$NoPush,
@@ -50,14 +52,47 @@ function Invoke-RepoGit {
   return ($out | Where-Object { $_ -is [string] })
 }
 
+function Select-NextIssue {
+  # 默认口径：任何 open issue 都是待修工单；只跳过 needs-human（避免死循环）与显式要求之外的标签。
+  $json = Invoke-GhChecked '列出 issue 失败' @('issue', 'list', '--repo', $Repo, '--state', 'open',
+    '--json', 'number,title,labels', '--limit', '50')
+  $items = @(ConvertFrom-Json -InputObject $json)
+  $candidates = @($items | Where-Object {
+      $names = @($_.labels | ForEach-Object { $_.name })
+      if (-not $Force -and ('needs-human' -in $names)) { return $false }
+      if ($RequireLabel -and ($RequireLabel -notin $names)) { return $false }
+      return $true
+    } | Sort-Object number)
+  return $candidates | Select-Object -First 1
+}
+
 $repoPath = 'C:\deepseek\publish\dsh-harness-pipeline'
 $failureCode = 1
 try {
-  $json = Invoke-GhChecked '读取 issue 失败' @('issue', 'view', $Issue, '--repo', $Repo, '--json', 'number,title,body,labels,url')
+  if ($Auto) {
+    $pick = Select-NextIssue
+    if (-not $pick) {
+      Write-Output 'NO_ISSUE 没有可处理的 open issue'
+      exit 0
+    }
+    $Issue = [int]$pick.number
+    Write-Output "PICK #$Issue $($pick.title)"
+  }
+
+  $json = Invoke-GhChecked '读取 issue 失败' @('issue', 'view', $Issue, '--repo', $Repo, '--json', 'number,title,body,state,labels,url')
   $issueData = ConvertFrom-Json -InputObject $json
   $labels = @($issueData.labels | ForEach-Object { $_.name })
-  if (-not $Force -and 'auto-fix' -cnotin $labels) {
-    Write-Output "SKIP #$Issue 缺少 auto-fix 标签"
+
+  if ([string]$issueData.state -eq 'CLOSED') {
+    Write-Output "SKIP #$Issue 该 issue 已关闭"
+    exit 2
+  }
+  if (-not $Force -and ('needs-human' -cin $labels)) {
+    Write-Output "SKIP #$Issue 已标记 needs-human（加 -Force 可强行重试）"
+    exit 2
+  }
+  if ($RequireLabel -and ($RequireLabel -cnotin $labels)) {
+    Write-Output "SKIP #$Issue 缺少 $RequireLabel 标签"
     exit 2
   }
 
@@ -74,7 +109,23 @@ try {
   }
 
   $body = [string]$issueData.body
+  # 反馈类 issue（多节建议）不能当"一次做完"的工单：只挑最小可落地的一条。
+  $isFeedback = ($labels -ccontains 'feedback') -or ($body -match '(?m)^#{1,6}\s*(建议|改进|痛点)')
   $goalDetail = $body -split '\r?\n' | Where-Object { $_ -match '^\s*[^#\s`]' } | Select-Object -First 1
+  $boundary = if ($isFeedback) {
+    @'
+这是反馈类 issue（一份建议清单），**不要试图一次全部实现**：
+- 只挑其中「最具体、最小、能在本仓库直接落地」的一条来改；
+- 在最终结果的「## 验收结果」里写明你实现的是哪一条；
+- 其余建议不实现、不改文件；若没有一条能明确落地，什么都不要改并说明原因（父级会按"无需改动"处理）。
+- 不允许修改 `scripts\gh-lib.ps1` 与 `tests\` 里的既有断言，除非该条建议本身就在说它们。
+'@
+  } else {
+    @'
+只修改 issue 明确指出的文件；issue 没说清就停下来说明，不要猜。
+- 禁止修改 `scripts\gh-lib.ps1` 与 `tests\` 里的既有断言，除非 issue 本身就在说它们。
+'@
+  }
   $task = @"
 ## 目标
 
@@ -83,8 +134,7 @@ $goalDetail
 
 ## 边界
 
-只修改 issue 明确指出的文件。禁止修改 scripts\gh-lib.ps1 与 tests\。
-原 issue 作为问题描述使用。本任务的边界和验收要求优先。
+$boundary
 
 ## 验收
 

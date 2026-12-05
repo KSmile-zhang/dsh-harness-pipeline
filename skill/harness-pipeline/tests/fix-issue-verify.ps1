@@ -59,18 +59,38 @@ exit /b 7
   Assert-Check ((Get-GhExe) -ieq $pathGh) 'Get-GhExe 回退到 PATH 中的 gh'
   $env:DSH_GH_EXE = $fakeGh
 
-  $unlabelled = '{"number":42,"title":"离线工单","body":"Reproduction steps","labels":[{"name":"bug"}],"url":"https://example.invalid/issues/42"}'
+  $unlabelled = '{"number":42,"title":"离线工单","body":"Reproduction steps","state":"OPEN","labels":[{"name":"bug"}],"url":"https://example.invalid/issues/42"}'
   $utf8 = [Text.UTF8Encoding]::new($false)
   [IO.File]::WriteAllText($fixturePath, $unlabelled, $utf8)
   $out, $code = Invoke-Gh -Arguments @('issue', 'view', '42')
   Assert-Check ($code -eq 0) 'Invoke-Gh 返回退出码'
   Assert-Check ((ConvertFrom-Json -InputObject $out).number -eq 42) 'Invoke-Gh 返回原生输出'
 
+  # 默认口径：没有 auto-fix 标签的 open issue 也是待修工单（用户 2026-12-05 明确要求）
   $output = @(& $mockFixPath -Issue 42 -DryRun)
   $code = $LASTEXITCODE
-  Assert-Check ($code -eq 2) '缺少标签退出 2'
-  Assert-Check ($output -ccontains 'SKIP #42 缺少 auto-fix 标签') '缺少标签输出 SKIP'
+  Assert-Check ($code -eq 0) '无标签的 open issue 直接可处理'
+  Assert-Check ($output -ccontains 'DRYRUN issue=#42 title=离线工单') '无标签也输出 DRYRUN'
+
+  $needsHuman = $unlabelled.Replace('"bug"', '"needs-human"')
+  [IO.File]::WriteAllText($fixturePath, $needsHuman, $utf8)
+  $output = @(& $mockFixPath -Issue 42 -DryRun)
+  $code = $LASTEXITCODE
+  Assert-Check ($code -eq 2) 'needs-human 退出 2'
+  Assert-Check (($output -join "`n").Contains('SKIP #42 已标记 needs-human')) 'needs-human 输出 SKIP'
   Assert-Check (($output -like 'DRYRUN *').Count -eq 0) 'SKIP 不输出派单计划'
+
+  $output = @(& $mockFixPath -Issue 42 -DryRun -Force)
+  $code = $LASTEXITCODE
+  Assert-Check ($code -eq 0) '-Force 跳过 needs-human 门禁'
+  Assert-Check ($output -ccontains 'DRYRUN issue=#42 title=离线工单') '-Force 输出 DRYRUN'
+
+  $closed = $needsHuman.Replace('"OPEN"', '"CLOSED"')
+  [IO.File]::WriteAllText($fixturePath, $closed, $utf8)
+  $output = @(& $mockFixPath -Issue 42 -DryRun)
+  $code = $LASTEXITCODE
+  Assert-Check ($code -eq 2) '已关闭 issue 退出 2'
+  Assert-Check (($output -join "`n").Contains('SKIP #42 该 issue 已关闭')) '已关闭 issue 输出 SKIP'
 
   [IO.File]::WriteAllText($fixturePath, $unlabelled.Replace('"bug"', '"auto-fix"'), $utf8)
   $output = @(& $mockFixPath -Issue 42 -DryRun)
@@ -79,6 +99,12 @@ exit /b 7
   Assert-Check ($output -ccontains 'DRYRUN issue=#42 title=离线工单') 'DRYRUN 输出 issue 和中文标题'
   Assert-Check ($output -ccontains "DRYRUN lab=$labPath") 'DRYRUN 输出 lab 路径'
   Assert-Check ($output -ccontains "DRYRUN task=$taskPath") 'DRYRUN 输出 task 路径'
+
+  [IO.File]::WriteAllText($fixturePath, $unlabelled.Replace('"bug"', '"feedback"'), $utf8)
+  $output = @(& $mockFixPath -Issue 42 -DryRun -RequireLabel auto-fix)
+  $code = $LASTEXITCODE
+  Assert-Check ($code -eq 2) '-RequireLabel 不匹配退出 2'
+  Assert-Check (($output -join "`n").Contains('SKIP #42 缺少 auto-fix 标签')) '-RequireLabel 输出 SKIP'
 
   [IO.File]::WriteAllText($fixturePath, $unlabelled, $utf8)
   $output = @(& $mockFixPath -Issue 42 -DryRun -Force)
