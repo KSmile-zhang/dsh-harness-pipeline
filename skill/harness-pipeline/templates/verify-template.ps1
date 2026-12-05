@@ -20,16 +20,24 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $script:failCount = 0
+$script:sampleCount = 0
 
 function Check {
-    param([string]$Name, [bool]$Passed, [string]$Detail, [string]$Actual, [string]$Expected)
+    param([string]$Name, [bool]$Passed, [string]$Detail, [string]$Actual, [string]$Expected, [string]$ResultDetail)
+
+    $script:sampleCount++
+    if (-not $Passed) { $script:failCount++ }
+    if ($ResultDetail -ne '') {
+        $status = if ($Passed) { 'PASS' } else { 'FAIL' }
+        Write-Output "$status $Name $ResultDetail"
+        return
+    }
 
     if ($Passed) {
         Write-Output "PASS  $Name"
         return
     }
 
-    $script:failCount++
     if ($Expected -ne '' -or $Actual -ne '') {
         Write-Output "FAIL $Name / 期望: $Expected / 实际: $Actual"
     } elseif ($Detail -ne '') {
@@ -56,6 +64,36 @@ function CheckContains {
         $Expected = $Expected.Substring(0, [Math]::Min($Expected.Length, 200))
     }
     Check -Name $Name -Passed $passed -Actual $Actual -Expected $Expected
+}
+
+function CheckPercentile {
+    param(
+        [string]$Name,
+        [AllowEmptyCollection()][double[]]$Values,
+        [double]$Max,
+        [ValidateRange(1, 2147483647)][int]$MinSamples = 20
+    )
+
+    $count = $Values.Count
+    if ($count -lt $MinSamples) {
+        Check -Name $Name -Passed $false -ResultDetail "样本不足（n=$count < $MinSamples），单次观测不能当分位数"
+        return
+    }
+
+    $sorted = @($Values | Sort-Object)
+    # numpy.percentile 默认的 linear 算法使用从 0 开始的索引。
+    $rank = ($count - 1) * 0.95
+    $lower = [int][Math]::Floor($rank)
+    $upper = [int][Math]::Ceiling($rank)
+    $p95 = $sorted[$lower] + ($rank - $lower) * ($sorted[$upper] - $sorted[$lower])
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    $p95Text = $p95.ToString('F1', $culture)
+    $maxText = $Max.ToString('G', $culture)
+    if ($p95 -le $Max) {
+        Check -Name $Name -Passed $true -ResultDetail "P95=${p95Text}ms ≤ ${maxText}ms（n=$count）"
+    } else {
+        Check -Name $Name -Passed $false -ResultDetail "P95=${p95Text}ms > 上限 ${maxText}ms（n=$count）"
+    }
 }
 
 function Invoke-Py {
@@ -134,6 +172,7 @@ if ($SelfTest) {
     )
     $unexpected = @(Compare-Object -ReferenceObject $expected -DifferenceObject $negative -CaseSensitive)
     $script:failCount = 0
+    $script:sampleCount = 0
     $positive = @(Invoke-Criteria -SelectedScope all -Probe {
         [pscustomobject]@{ ExitCode = 0; Stdout = '{"status":"ok","items":["sample"]}' }
     })
@@ -153,6 +192,7 @@ Invoke-Criteria -SelectedScope $Scope -Probe {
     param($layer)
     Invoke-Py -Arguments @($implementation, $layer)
 }
+Write-Output "Samples: $script:sampleCount"
 if ($script:failCount -ne 0) {
     Write-Output 'VERIFY_FAIL'
     Write-Output "$script:failCount 项失败"

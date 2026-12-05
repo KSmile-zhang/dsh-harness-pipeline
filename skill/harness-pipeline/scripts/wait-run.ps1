@@ -11,7 +11,7 @@ $byPath = $PSCmdlet.ParameterSetName -eq 'Path'
 $labDir = if ($byPath) {
   $Path
 } else {
-  $labRoot = if ($env:DSH_LAB_ROOT) { $env:DSH_LAB_ROOT } else { Split-Path -Parent (Split-Path -Parent $PSScriptRoot) }
+  $labRoot = if ($env:DSH_LAB_ROOT) { $env:DSH_LAB_ROOT } else { 'C:\deepseek\.dsh\lab' }
   Join-Path $labRoot $Lab
 }
 

@@ -2,6 +2,12 @@
 $root = Split-Path -Parent $PSScriptRoot
 $verify = Join-Path $root 'templates\verify-template.ps1'
 $corpus = Join-Path $root 'templates\TASK-template-corpus.md'
+# 独立工单目录只交付改动文件，语料模板从已安装的只读原件检查。
+if (-not (Test-Path -LiteralPath $corpus -PathType Leaf) -and
+    (Test-Path -LiteralPath (Join-Path $root 'TASK-01.md') -PathType Leaf) -and
+    -not (Test-Path -LiteralPath (Join-Path $root 'SKILL.md') -PathType Leaf)) {
+    $corpus = Join-Path $HOME '.dsh\skills\harness-pipeline\templates\TASK-template-corpus.md'
+}
 $script:failCount = 0
 
 function Check {
@@ -79,6 +85,7 @@ if ($Scope -eq 'code') {
     CheckContains -Name '字面子串存在' -Actual '标记[a*c]存在' -Expected '[a*c]'
     CheckContains -Name '子串在第 200 字符之后' -Actual (('界' * 201) + '标记') -Expected '标记'
     CheckContains -Name '空子串' -Actual '' -Expected ''
+    CheckPercentile -Name '延迟通过' -Values ((831.0, 831.0) + (,811.0) * 38) -Max 1000
 } else {
     Check -Name '布尔失败' -Passed $false -Actual '现有' -Expected '目标'
     Check -Name '旧式失败' -Passed $false -Detail '原有说明'
@@ -88,6 +95,8 @@ if ($Scope -eq 'code') {
     CheckContains -Name '通配符按字面处理' -Actual 'abc' -Expected 'a*c'
     $prefix = '界' * 200
     CheckContains -Name '比较完整文本并截断显示' -Actual ($prefix + '实') -Expected ($prefix + '期')
+    CheckPercentile -Name '延迟样本不足' -Values (1..6) -Max 1000
+    CheckPercentile -Name '延迟超限' -Values ((1244.0, 1244.0) + (,1234.0) * 38) -Max 1000
 }
 
 '@
@@ -126,7 +135,7 @@ if ($Scope -eq 'code') {
         }
         Check '失败退出码和汇总计数' (
             $failExit -eq 1 -and $failOutput -ccontains 'VERIFY_FAIL' -and
-            @($failOutput -clike 'FAIL *').Count -eq 8 -and $failOutput[-1] -ceq '8 项失败'
+            @($failOutput -clike 'FAIL *').Count -eq 10 -and $failOutput[-1] -ceq '10 项失败'
         ) $failDetail
 
         # 故意放过负对照，确认单条假绿和全部假绿都无法通过自检。
@@ -143,6 +152,19 @@ if ($Scope -eq 'code') {
                 $status -eq 1 -and $output[-1] -ceq $mutation.Marker
             ) ($output -join ' / ')
         }
+
+        Check 'CheckPercentile 样本不足必 FAIL' (
+            $failOutput -ccontains 'FAIL 延迟样本不足 样本不足（n=6 < 20），单次观测不能当分位数'
+        ) $failDetail
+        Check 'CheckPercentile P95 超限必 FAIL' (
+            $failOutput -ccontains 'FAIL 延迟超限 P95=1234.5ms > 上限 1000ms（n=40）'
+        ) $failDetail
+        Check 'CheckPercentile P95 通过必 PASS' (
+            $passOutput -ccontains 'PASS 延迟通过 P95=812.0ms ≤ 1000ms（n=40）'
+        ) $passDetail
+        Check 'CheckPercentile 计入 Samples 总数' (
+            $passOutput -ccontains 'Samples: 8' -and $failOutput -ccontains 'Samples: 10'
+        ) "通过用例 $passDetail / 失败用例 $failDetail"
     } finally {
         [IO.File]::Delete($fixture)
     }
