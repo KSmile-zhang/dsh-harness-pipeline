@@ -619,6 +619,24 @@ RESULT.md：改了什么 → 为什么 → 每步验收的实际输出 → 阻�
 | ✅ | 完成（Codex 带 token，Claude 带 turns 与美元成本） |
 | ■ | 退出码与总用时；**看板以 ✅ 判定完成，不再等进程退出（Codex 收尾固定要 ~10s）** |
 
+## Claude 网关接入（2026-12-05）
+
+Claude Code 把 `ANTHROPIC_BASE_URL` 当作 API 根，自己再拼 `/v1/messages`，所以填网关地址**不能带 `/v1`**：
+
+- 正确：`https://www.modelservice.top` → 实际请求 `https://www.modelservice.top/v1/messages`
+- 错误：`https://www.modelservice.top/v1` → 实际请求 `.../v1/v1/messages`，网关 404，而 Claude Code 报的是「选中的模型可能不存在或没有权限」，**极易误判成模型名写错**
+
+`~/.claude/settings.json` 的 `env` 块里放：
+- `ANTHROPIC_BASE_URL`（不带 `/v1`）
+- `ANTHROPIC_AUTH_TOKEN` 与 `ANTHROPIC_API_KEY` 填同一个 key（不同版本取不同的变量，两个都填最稳）
+- `ANTHROPIC_DEFAULT_SONNET_MODEL` / `ANTHROPIC_DEFAULT_OPUS_MODEL` / `ANTHROPIC_DEFAULT_HAIKU_MODEL` / `ANTHROPIC_DEFAULT_FABLE_MODEL` 的值必须与网关 `/v1/models` 返回的 id 完全一致（是 `claude-opus-5-5`，不是 `claude-opus-5.5`）
+
+`run-agent.mjs` 起 claude 子进程时会把 settings.json 的 `env` 合进子进程环境：宿主进程可能残留过期的 `ANTHROPIC_BASE_URL`，不覆盖就会串到别的网关。
+
+换 key 后先做两件冒烟，再派单：
+1. 直连：`POST <base>/v1/messages`（`x-api-key` + `anthropic-version: 2023-06-01`）→ 200
+2. CLI：`claude -p --model sonnet --permission-mode dontAsk --output-format json` → `is_error=false`
+
 ## 收尾：用完记得写反馈
 
 一轮流水线收尾（合并 → 验收 → 推送）之后，**调用 `pipeline-feedback` 技能**，把这次的经验写成结构化反馈并提交成 GitHub issue：

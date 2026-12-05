@@ -13,6 +13,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
 
 function parseArgs(argv) {
@@ -104,12 +105,33 @@ emit(`▶ ${args.agent} 开始 | perm=${args.perm || "workspace"} | cwd=${cwd} |
 if (args.note) emit(`🎯 ${args.note}`);
 
 const command = buildCommand();
+
+/**
+ * Claude 的 API 配置以 ~/.claude/settings.json 的 env 块为准。
+ * DSH 宿主进程可能带着过期的 ANTHROPIC_BASE_URL / 旧 token，子进程继承后会覆盖 CLI 自己的配置，
+ * 所以这里把 settings.json 的 env 显式合进来（settings 优先）。
+ */
+function childEnv() {
+  const env = { ...process.env, NO_COLOR: '1', FORCE_COLOR: '0' };
+  if (args.agent !== 'claude') return env;
+  try {
+    const p = path.join(os.homedir(), '.claude', 'settings.json');
+    const cfg = JSON.parse(fs.readFileSync(p, 'utf8'));
+    for (const [k, v] of Object.entries(cfg.env || {})) {
+      if (typeof v === 'string' && v) env[k] = v;
+    }
+  } catch (e) {
+    emit(`⚠️ 读 ~/.claude/settings.json 失败（沿用宿主环境）：${e.message}`);
+  }
+  return env;
+}
+
 const child = spawn(command, {
   cwd,
   shell: true,
   windowsHide: true,
   stdio: ['pipe', 'pipe', 'pipe'],
-  env: { ...process.env, NO_COLOR: '1', FORCE_COLOR: '0' },
+  env: childEnv(),
 });
 child.stdin.end(prompt);
 
