@@ -619,6 +619,23 @@ RESULT.md：改了什么 → 为什么 → 每步验收的实际输出 → 阻�
 | ✅ | 完成（Codex 带 token，Claude 带 turns 与美元成本） |
 | ■ | 退出码与总用时；**看板以 ✅ 判定完成，不再等进程退出（Codex 收尾固定要 ~10s）** |
 
+## 收尾：用完记得写反馈
+
+一轮流水线收尾（合并 → 验收 → 推送）之后，**调用 `pipeline-feedback` 技能**，把这次的经验写成结构化反馈并提交成 GitHub issue：
+
+1. 先按该技能要求的六项证据收集：run id、lab 路径、失败原文、涉及 `文件:行号`、验证命令、是否会阻断。
+2. 只写**这次新出现**且**能落到文件**的教训；已经修好的、一次性的环境偶发不写。
+3.
+
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.dsh\skills\pipeline-feedback\scripts\file-feedback.ps1" `
+     -File <反馈.md> -Project <项目名> -Runs <run 数>
+   ```
+
+4. 同标题的 open issue 会变成「追加评论」，不会刷重复 issue；命中任何 key 会被脚本直接拒绝（exit 4）。
+
+反方向也成立：仓库里带 `feedback` + `auto-fix` 标签的 issue 就是**待修工单**，用 `scripts\fix-issue.ps1 -Issue <n>` 拉下来派 Codex 修、验收、提交、回帖关单。
+
 ## 便宜档
 
 不需要过程、只要结论时，直接用 `subagent_codex` / `subagent_claude_code`。本流水线贵在"看得见"和"可留证"，不贵在速度。

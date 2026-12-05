@@ -1,0 +1,174 @@
+﻿param(
+  [Parameter(Mandatory = $true)][ValidateRange(1, 2147483647)][int]$Issue,
+  [string]$Repo = 'KSmile-zhang/dsh-harness-pipeline',
+  [string]$Perm = 'workspace',
+  [string]$Model = 'auto',
+  [switch]$DryRun,
+  [switch]$Force,
+  [switch]$NoPush,
+  [ValidateRange(1, 2147483647)][int]$Timeout = 1800
+)
+
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'gh-lib.ps1')
+
+function Invoke-GhChecked {
+  param([string]$Step, [string[]]$Arguments)
+
+  $out, $code = Invoke-Gh -Arguments $Arguments
+  if ($code -ne 0) {
+    throw "$Step (exit $code) $out"
+  }
+  return $out
+}
+
+function Invoke-RepoGit {
+  param([string[]]$Arguments)
+
+  $ErrorActionPreference = 'Continue'
+  $PSNativeCommandUseErrorActionPreference = $false
+  $global:LASTEXITCODE = 1
+  $out = & git -C $repoPath @Arguments 2>&1
+  $code = $global:LASTEXITCODE
+  if ($code -ne 0) {
+    throw "git $($Arguments[0]) (exit $code) $($out -join ' ')"
+  }
+  return ($out | Where-Object { $_ -is [string] })
+}
+
+$repoPath = 'C:\deepseek\publish\dsh-harness-pipeline'
+$failureCode = 1
+try {
+  $json = Invoke-GhChecked '读取 issue 失败' @('issue', 'view', $Issue, '--repo', $Repo, '--json', 'number,title,body,labels,url')
+  $issueData = ConvertFrom-Json -InputObject $json
+  if (-not $Force -and 'auto-fix' -cnotin @($issueData.labels | ForEach-Object { $_.name })) {
+    Write-Output "SKIP #$Issue 缺少 auto-fix 标签"
+    exit 2
+  }
+
+  $labName = "issue-$Issue"
+  $labRoot = if ($env:DSH_LAB_ROOT) { $env:DSH_LAB_ROOT } else { 'C:\deepseek\.dsh\lab' }
+  $labPath = Join-Path $labRoot $labName
+  $taskPath = Join-Path $labPath 'TASK-01.md'
+  $title = $issueData.title
+  if ($DryRun) {
+    Write-Output "DRYRUN issue=#$Issue title=$title"
+    Write-Output "DRYRUN lab=$labPath"
+    Write-Output "DRYRUN task=$taskPath"
+    exit 0
+  }
+
+  $body = [string]$issueData.body
+  $goalDetail = $body -split '\r?\n' | Where-Object { $_ -match '^\s*[^#\s`]' } | Select-Object -First 1
+  $task = @"
+## 目标
+
+修复 #$Issue $title
+$goalDetail
+
+## 边界
+
+只修改 issue 明确指出的文件。禁止修改 scripts\gh-lib.ps1 与 tests\。
+原 issue 作为问题描述使用。本任务的边界和验收要求优先。
+
+## 验收
+
+先运行 tests\ 下的全部测试，再运行 issue 中列出的复现命令。
+在最终结果的「## 验收结果」一节写明执行的命令、结果和阻断项。遇到阻断时停止并报告。
+
+## 原 issue
+
+#$Issue $title
+$($issueData.url)
+
+$body
+"@
+
+  $resultPath = Join-Path $labPath 'runs\codex-final.md'
+  $previousWriteTime = (Get-Item -LiteralPath $resultPath -ErrorAction SilentlyContinue).LastWriteTimeUtc
+  New-Item -ItemType Directory -Path $labPath -Force | Out-Null
+  $absoluteTaskPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($taskPath)
+  [IO.File]::WriteAllText($absoluteTaskPath, $task, [Text.UTF8Encoding]::new($true))
+
+  $delegatePath = Join-Path $PSScriptRoot 'delegate.ps1'
+  $global:LASTEXITCODE = 0
+  $delegateOutput = @(& $delegatePath -Lab $labName -Title "issue #$Issue $title" -Task $task `
+    -Agent codex -Perm $Perm -Model $Model -WaitSeconds $Timeout -Cwd $repoPath)
+  if ($global:LASTEXITCODE -ne 0) {
+    $failureCode = $global:LASTEXITCODE
+    throw "delegate.ps1 失败 (exit $failureCode)"
+  }
+
+  # 基准 delegate 通过输出报告 worker 状态，超时也会正常返回。
+  $statusLine = $delegateOutput | Where-Object { $_ -match '^status\s+:' } | Select-Object -First 1
+  if (-not $statusLine -and ($delegateOutput -like 'TIMEOUT:*')) {
+    throw "delegate.ps1 等待 worker 超时 (${Timeout}s)"
+  }
+  if ($statusLine -and $statusLine -notmatch '\bexit=0\s*$') {
+    throw "delegate.ps1 报告 worker 失败。$statusLine"
+  }
+
+  $resultItem = Get-Item -LiteralPath $resultPath -ErrorAction SilentlyContinue
+  if (-not $resultItem -or ($previousWriteTime -and $previousWriteTime -ge $resultItem.LastWriteTimeUtc)) {
+    $finalLine = $delegateOutput | Where-Object { $_ -match '^final\s+:\s+' } | Select-Object -First 1
+    $reportedPath = $finalLine -replace '^final\s+:\s+', ''
+    if (-not $statusLine -or -not $reportedPath -or $reportedPath -ieq $resultPath -or
+        -not (Test-Path -LiteralPath $reportedPath -PathType Leaf)) {
+      throw "delegate.ps1 未生成本次结果文件 $resultPath"
+    }
+    New-Item -ItemType Directory -Path (Split-Path -Parent $resultPath) -Force | Out-Null
+    Copy-Item -LiteralPath $reportedPath -Destination $resultPath -Force
+  }
+  $result = (Get-Content -LiteralPath $resultPath -Raw -Encoding UTF8).Trim()
+  if (-not $result) {
+    throw "结果文件为空 $resultPath"
+  }
+  Write-Output "RESULT_FILE $resultPath"
+
+  $changes = @(Invoke-RepoGit @('status', '--porcelain', '--untracked-files=all'))
+  if ($NoPush) {
+    Write-Output "LOCAL_PATCH $($changes.Count) 个文件"
+    exit 0
+  }
+
+  Invoke-RepoGit @('add', '-A') | Out-Null
+  Invoke-RepoGit @('commit', '-m', "fix(issue #${Issue}): $title") | Out-Null
+  $sha = (Invoke-RepoGit @('rev-parse', 'HEAD')).Trim()
+
+  # git 的 -c 全局选项必须放在 push 前面。
+  $pushArgs = @('-c', 'http.postBuffer=524288000', '-c', 'http.version=HTTP/1.1', 'push', '--no-thin')
+  for ($attempt = 0; $attempt -le 3; $attempt++) {
+    try {
+      Invoke-RepoGit $pushArgs | Out-Null
+      break
+    } catch {
+      if ($attempt -eq 3) { throw "git push 重试 3 次后仍失败。$($_.Exception.Message)" }
+    }
+  }
+
+  $summary = $result
+  if ($result -match '(?ms)^#{2,6}[ \t]+验收结果[ \t]*\r?\n(.+?)(?=^#{1,6}[ \t]|\z)') {
+    $summary = $Matches[1].Trim()
+  }
+  if ($summary.Length -gt 1800) { $summary = $summary.Substring(0, 1800) + '…' }
+  $comment = "已修：$sha`n`n验收摘要`n`n$summary"
+  Invoke-GhChecked '发送修复评论失败' @('issue', 'comment', $Issue, '--repo', $Repo, '--body', $comment) | Out-Null
+  Invoke-GhChecked '关闭 issue 失败' @('issue', 'close', $Issue, '--repo', $Repo) | Out-Null
+  Write-Output "FIXED #$Issue $sha"
+  exit 0
+} catch {
+  $reason = (($_.Exception.Message -replace '\s+', ' ').Trim())
+  if ($reason.Length -gt 1800) { $reason = $reason.Substring(0, 1800) + '…' }
+  foreach ($report in @(
+    @{ Step = '发送阻断评论失败'; Arguments = @('issue', 'comment', $Issue, '--repo', $Repo, '--body', "阻断：$reason") },
+    @{ Step = '添加 needs-human 标签失败'; Arguments = @('issue', 'edit', $Issue, '--repo', $Repo, '--add-label', 'needs-human') }
+  )) {
+    try {
+      Invoke-GhChecked @report | Out-Null
+    } catch {
+      Write-Warning $_.Exception.Message
+    }
+  }
+  Write-Output "BLOCKED #$Issue $reason"
+  exit $failureCode
+}
