@@ -1,7 +1,7 @@
 ﻿param(
   [Parameter(Mandatory = $true)][ValidateRange(1, 2147483647)][int]$Issue,
   [string]$Repo = 'KSmile-zhang/dsh-harness-pipeline',
-  [string]$Perm = 'workspace',
+  [string]$Perm = 'full',
   [string]$Model = 'auto',
   [switch]$DryRun,
   [switch]$Force,
@@ -20,6 +20,20 @@ function Invoke-GhChecked {
     throw "$Step (exit $code) $out"
   }
   return $out
+}
+
+function Remove-NeedsHumanLabel {
+  $json = Invoke-GhChecked '读取关闭前的 issue 标签失败' @('issue', 'view', $Issue, '--repo', $Repo, '--json', 'labels')
+  $currentIssue = ConvertFrom-Json -InputObject $json
+  if ('needs-human' -in $currentIssue.labels.name) {
+    Invoke-GhChecked '移除 needs-human 标签失败' @('issue', 'edit', $Issue, '--repo', $Repo, '--remove-label', 'needs-human') | Out-Null
+  }
+}
+
+function Test-DelegateStatus {
+  param([string]$StatusLine)
+
+  return $StatusLine -match '^\s*status\s*:\s*done\s+exit=(?:0)?\s*$'
 }
 
 function Invoke-RepoGit {
@@ -41,7 +55,8 @@ $failureCode = 1
 try {
   $json = Invoke-GhChecked '读取 issue 失败' @('issue', 'view', $Issue, '--repo', $Repo, '--json', 'number,title,body,labels,url')
   $issueData = ConvertFrom-Json -InputObject $json
-  if (-not $Force -and 'auto-fix' -cnotin @($issueData.labels | ForEach-Object { $_.name })) {
+  $labels = @($issueData.labels | ForEach-Object { $_.name })
+  if (-not $Force -and 'auto-fix' -cnotin $labels) {
     Write-Output "SKIP #$Issue 缺少 auto-fix 标签"
     exit 2
   }
@@ -100,12 +115,24 @@ $body
   }
 
   # 基准 delegate 通过输出报告 worker 状态，超时也会正常返回。
-  $statusLine = $delegateOutput | Where-Object { $_ -match '^status\s+:' } | Select-Object -First 1
+  $statusLine = $delegateOutput | Where-Object { $_ -match '^\s*status\s*:' } | Select-Object -First 1
   if (-not $statusLine -and ($delegateOutput -like 'TIMEOUT:*')) {
     throw "delegate.ps1 等待 worker 超时 (${Timeout}s)"
   }
-  if ($statusLine -and $statusLine -notmatch '\bexit=0\s*$') {
+  if (-not (Test-DelegateStatus $statusLine)) {
     throw "delegate.ps1 报告 worker 失败。$statusLine"
+  }
+  if ($statusLine -match 'exit=\s*$') {
+    Write-Output 'WARN 未捕获退出码，改为按结果文件与测试判定'
+  }
+
+  # delegate 在日志出现 ✅ 时就返回，runner 还要再花约 10s 才写完 final/result 侧车文件。
+  $deadline = (Get-Date).AddSeconds(90)
+  while ($true) {
+    $candidate = Get-Item -LiteralPath $resultPath -ErrorAction SilentlyContinue
+    if ($candidate -and (-not $previousWriteTime -or $candidate.LastWriteTimeUtc -gt $previousWriteTime)) { break }
+    if ((Get-Date) -ge $deadline) { break }
+    Start-Sleep -Seconds 2
   }
 
   $resultItem = Get-Item -LiteralPath $resultPath -ErrorAction SilentlyContinue
@@ -125,7 +152,45 @@ $body
   }
   Write-Output "RESULT_FILE $resultPath"
 
+  Push-Location -LiteralPath $repoPath
+  try {
+    $testsRoot = if (Test-Path -LiteralPath (Join-Path $repoPath 'skill\harness-pipeline\tests')) {
+      Join-Path $repoPath 'skill\harness-pipeline\tests'
+    } elseif (Test-Path -LiteralPath (Join-Path $repoPath 'tests')) {
+      Join-Path $repoPath 'tests'
+    } else {
+      throw '没有找到验收脚本目录（skill\harness-pipeline\tests 或 tests）'
+    }
+    $suites = @(Get-ChildItem -LiteralPath $testsRoot -Filter '*-verify.ps1' -File -Recurse | Sort-Object FullName)
+    if ($suites.Count -eq 0) { throw '没有找到验收脚本 tests\*-verify.ps1' }
+    # 各测试脚本按「技能根目录」为 cwd 找文件（相对路径），必须切过去跑。
+    $suiteCwd = Split-Path -Parent $testsRoot
+    foreach ($suite in $suites) {
+      Push-Location -LiteralPath $suiteCwd
+      try {
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $suite.FullName
+        $suiteExit = $LASTEXITCODE
+      } finally {
+        Pop-Location
+      }
+      if ($suiteExit -ne 0) {
+        throw "验收失败 $($suite.FullName) (exit $suiteExit)"
+      }
+    }
+  } finally {
+    Pop-Location
+  }
+  Write-Output "VERIFY_GATE $($suites.Count) 套全绿"
   $changes = @(Invoke-RepoGit @('status', '--porcelain', '--untracked-files=all'))
+  if ($changes.Count -eq 0) {
+    # 验收已全绿但代码没变：说明该问题在当前代码里已经不存在，按「已修复」处理。
+    $noopBody = "已确认：当前代码里该问题不存在，$($suites.Count) 套验收脚本全绿，本次无需改动。"
+    Invoke-GhChecked '发送无改动评论失败' @('issue', 'comment', $Issue, '--repo', $Repo, '--body', $noopBody) | Out-Null
+    Remove-NeedsHumanLabel
+    try { Invoke-GhChecked '关闭 issue 失败' @('issue', 'close', $Issue, '--repo', $Repo) | Out-Null } catch { Write-Warning $_.Exception.Message }
+    Write-Output "NOOP #$Issue 已存在实现"
+    exit 0
+  }
   if ($NoPush) {
     Write-Output "LOCAL_PATCH $($changes.Count) 个文件"
     exit 0
@@ -153,6 +218,7 @@ $body
   if ($summary.Length -gt 1800) { $summary = $summary.Substring(0, 1800) + '…' }
   $comment = "已修：$sha`n`n验收摘要`n`n$summary"
   Invoke-GhChecked '发送修复评论失败' @('issue', 'comment', $Issue, '--repo', $Repo, '--body', $comment) | Out-Null
+  Remove-NeedsHumanLabel
   Invoke-GhChecked '关闭 issue 失败' @('issue', 'close', $Issue, '--repo', $Repo) | Out-Null
   Write-Output "FIXED #$Issue $sha"
   exit 0

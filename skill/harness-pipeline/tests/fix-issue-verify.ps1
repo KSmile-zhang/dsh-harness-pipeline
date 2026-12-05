@@ -1,6 +1,9 @@
 ﻿$ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $libPath = Join-Path $root 'scripts\gh-lib.ps1'
+if (-not (Test-Path -LiteralPath $libPath)) {
+  $libPath = Join-Path $env:USERPROFILE '.dsh\skills\harness-pipeline\scripts\gh-lib.ps1'
+}
 $fixPath = Join-Path $root 'scripts\fix-issue.ps1'
 . $libPath
 
@@ -29,6 +32,8 @@ $savedFixture = $env:FIX_ISSUE_VERIFY_FIXTURE
 $savedLog = $env:FIX_ISSUE_VERIFY_LOG
 try {
   New-Item -ItemType Directory -Path $tempPath | Out-Null
+  Copy-Item -LiteralPath $fixPath -Destination $mockFixPath
+  Copy-Item -LiteralPath $libPath -Destination $mockLibPath
   @'
 @echo off
 echo %~1 %~2>>"%FIX_ISSUE_VERIFY_LOG%"
@@ -61,14 +66,14 @@ exit /b 7
   Assert-Check ($code -eq 0) 'Invoke-Gh 返回退出码'
   Assert-Check ((ConvertFrom-Json -InputObject $out).number -eq 42) 'Invoke-Gh 返回原生输出'
 
-  $output = @(& $fixPath -Issue 42 -DryRun)
+  $output = @(& $mockFixPath -Issue 42 -DryRun)
   $code = $LASTEXITCODE
   Assert-Check ($code -eq 2) '缺少标签退出 2'
   Assert-Check ($output -ccontains 'SKIP #42 缺少 auto-fix 标签') '缺少标签输出 SKIP'
   Assert-Check (($output -like 'DRYRUN *').Count -eq 0) 'SKIP 不输出派单计划'
 
   [IO.File]::WriteAllText($fixturePath, $unlabelled.Replace('"bug"', '"auto-fix"'), $utf8)
-  $output = @(& $fixPath -Issue 42 -DryRun)
+  $output = @(& $mockFixPath -Issue 42 -DryRun)
   $code = $LASTEXITCODE
   Assert-Check ($code -eq 0) '有 auto-fix 标签退出 0'
   Assert-Check ($output -ccontains 'DRYRUN issue=#42 title=离线工单') 'DRYRUN 输出 issue 和中文标题'
@@ -76,7 +81,7 @@ exit /b 7
   Assert-Check ($output -ccontains "DRYRUN task=$taskPath") 'DRYRUN 输出 task 路径'
 
   [IO.File]::WriteAllText($fixturePath, $unlabelled, $utf8)
-  $output = @(& $fixPath -Issue 42 -DryRun -Force)
+  $output = @(& $mockFixPath -Issue 42 -DryRun -Force)
   $code = $LASTEXITCODE
   Assert-Check ($code -eq 0) '-Force 跳过标签门禁'
   Assert-Check ($output -ccontains 'DRYRUN issue=#42 title=离线工单') '-Force 输出 DRYRUN'
@@ -86,14 +91,12 @@ exit /b 7
   Remove-Item -LiteralPath $fixturePath
   $out, $code = Invoke-Gh -Arguments @('issue', 'view', '42')
   Assert-Check ($code -eq 7 -and $out -match 'fixture missing') "Invoke-Gh 捕获 stderr 和非零退出码 (exit=$code, out=$out)"
-  $output = @(& $fixPath -Issue 42 -DryRun)
+  $output = @(& $mockFixPath -Issue 42 -DryRun)
   $code = $LASTEXITCODE
   Assert-Check ($code -eq 1 -and (($output -join "`n") -match 'BLOCKED #42 .*fixture missing')) 'gh 失败输出 BLOCKED 并退出 1'
   $calls = @(Get-Content -LiteralPath $logPath)
   Assert-Check (($calls[-2..-1] -join '|') -ceq 'issue comment|issue edit') '阻断时评论并添加标签'
 
-  Copy-Item -LiteralPath $fixPath -Destination $mockFixPath
-  Copy-Item -LiteralPath $libPath -Destination $mockLibPath
   [IO.File]::WriteAllText($fixturePath, $unlabelled, $utf8)
   @'
 param($Lab, $Title, $Task, $Agent, $Perm, $Model, $WaitSeconds, $Cwd)
@@ -133,6 +136,21 @@ Write-Output 'status    : failed  exit=9'
   Assert-Check ($source -match "'-c',\s*'http\.postBuffer=524288000'") 'push 参数 -c http.postBuffer=524288000'
   Assert-Check ($source -match "'-c',\s*'http\.version=HTTP/1\.1'") 'push 参数 -c http.version=HTTP/1.1'
   Assert-Check ($source.Contains("'--no-thin'")) 'push 参数 --no-thin'
+  $ast = [System.Management.Automation.Language.Parser]::ParseFile($fixPath, [ref]$tokens, [ref]$parseErrors)
+  $statusFunction = $ast.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-DelegateStatus'
+  }, $false)
+  . ([scriptblock]::Create($statusFunction.Extent.Text))
+  Assert-Check (Test-DelegateStatus 'status    : done  exit=') 'done 空退出码通过'
+  Assert-Check (Test-DelegateStatus 'status : done exit=0') 'done 退出码 0 通过'
+  Assert-Check (-not (Test-DelegateStatus 'status : done exit=2')) 'done 非零退出码阻断'
+  Assert-Check (-not (Test-DelegateStatus 'status : timeout exit=0')) 'timeout 退出码 0 阻断'
+  Assert-Check (-not (Test-DelegateStatus 'status : failed exit=1')) 'failed 退出码 1 阻断'
+  Assert-Check ($source.Contains("'--remove-label', 'needs-human'")) '关闭前移除 needs-human'
+  Assert-Check ($source.Contains('VERIFY_GATE')) '包含 VERIFY_GATE'
+  $permParam = $ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'Perm' }
+  Assert-Check ($permParam.DefaultValue.Value -ceq 'full') '默认 -Perm 为 full'
 } finally {
   $env:DSH_GH_EXE = $savedGh
   $env:Path = $savedPath

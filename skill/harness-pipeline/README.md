@@ -98,7 +98,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.dsh\skill
 ## 四个核心机制
 
 - **TASK 就是工单**：`TASK-0N.md` 落盘，看板按 lab/轮次聚合，返工也是新工单（`TASK-02.md`），历史不会丢。
-- **权限三档**：`read-only` / `workspace` / `full`，分别映射到两家 CLI 的原生沙箱参数；`full` 只在装依赖、访问网络、改仓库外文件时用。
+- **权限三档**：`read-only` / `workspace` / `full`，分别映射到两家 CLI 的原生沙箱参数。`fix-issue.ps1` 自动修复默认 `full`，只在明确只读时改小（`-Perm read-only`）。其他派单按需选择权限。
 - **按任务路由**：`-Agent auto` 时，前端/设计类任务（页面、界面、样式、布局、组件、动效、响应式、Figma、Tailwind、Vue/React…）路由到 **Claude**，其余交给 **Codex**；显式 `-Agent codex|claude` 永远优先。路由只读**净化后**的标题与正文——引号、「」、《》、反引号、代码块里的领域词（比如数据字段叫「图像与器物」）不参与匹配，不会被误判成图像任务。
 - **并行 + 合并**：两份 lab 各改不同文件时才能并行，`merge-labs.ps1` 会先断言文件集不相交，再 overlay 到第三份 lab 并重跑验收——"各自通过"不等于"合起来通过"。并行单的工单必须写**"禁止改"清单**（只写"只改 Z"会被另一个 worker 顺手改掉共同文件）；`MANIFEST` 是 cwd 全量差异，**不能归因到单个 run**；合并后还要做一次**"文档 vs 实现"对账**——`merge-labs` 只能查文件集，查不了语义。
 - **验收先于执行**：父级先写 `verify.ps1` 并跑一次**红灯基线**（`-SelfTest` 在空实现上必须红），否则无法区分"脚本太严"和"实现太差"；假绿是比 worker 误报更危险的失败。断言还要能**对抗自己**：`CheckEqual` / `CheckContains` 失败时打印「期望 vs 实际」，判据（如"同名即脏数据"）必须先看样本再写。
