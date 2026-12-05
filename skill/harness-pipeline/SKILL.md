@@ -653,7 +653,7 @@ Claude Code 把 `ANTHROPIC_BASE_URL` 当作 API 根，自己再拼 `/v1/messages
 
 4. 同标题的 open issue 会变成「追加评论」，不会刷重复 issue；命中任何 key 会被脚本直接拒绝（exit 4）。
 
-反方向也成立：仓库里带 `feedback` + `auto-fix` 标签的 issue 就是**待修工单**，用 `scripts\fix-issue.ps1 -Issue <n>` 拉下来派 Codex 修、验收、提交、回帖关单。
+反方向也成立：仓库里**任何 open issue 都是待修工单**（不要求标签；已打 `needs-human` 或已关闭的会跳过），用 `scripts\fix-issue.ps1 -Auto` 自动挑编号最小的一个，或 `-Issue <n>` 指定；脚本会派 Codex 修、跑 `tests\*-verify.ps1` 验收、提交推送、回帖关单。反馈类 issue（`feedback` 标签或含「建议/改进/痛点」小节）只挑最小可落地的一条实现。
 
 ## 便宜档
 
