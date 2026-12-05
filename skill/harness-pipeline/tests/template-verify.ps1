@@ -57,9 +57,95 @@ if ($hasVerify) {
     $selfTestExit = $LASTEXITCODE
     Check 'SelfTest 覆盖全部层并返回 SELFTEST_RED_OK' (
         $selfTestExit -eq 0 -and $selfTestOutput[-1] -ceq 'SELFTEST_RED_OK' -and
-        $selfTestOutput -ccontains 'FAIL  接口状态：业务断言失败' -and
-        $selfTestOutput -ccontains 'FAIL  数据内容：业务断言失败'
+        $selfTestOutput -ccontains 'FAIL 接口状态：业务断言失败 / 期望: "ok" / 实际: null' -and
+        $selfTestOutput -ccontains 'FAIL 数据内容：业务断言失败 / 期望: 非空 JSON 数组 / 实际: null'
     ) ($selfTestOutput -join ' / ')
+
+    # 在临时模板中添加示例判据，保留模板的断言实现、入口和汇总。
+    $fixture = Join-Path ([IO.Path]::GetTempPath()) ("verify-template-{0}.ps1" -f [guid]::NewGuid())
+    $entry = '$implementation = Join-Path'
+    $entryIndex = $verifyText.IndexOf($entry, [StringComparison]::Ordinal)
+    if ($entryIndex -lt 0) { throw '找不到验收模板的常规入口' }
+    $criteria = @'
+function Invoke-Py {
+    param([string[]]$Arguments)
+    [pscustomobject]@{ ExitCode = 0; Stdout = '{"status":"ok","items":[]}' }
+}
+
+if ($Scope -eq 'code') {
+    Check -Name '布尔通过' -Passed $true -Actual '实际示例' -Expected '期望示例'
+    CheckEqual -Name '文本相等' -Actual 'ready' -Expected 'ready'
+    CheckEqual -Name '空值相等' -Actual '' -Expected ''
+    CheckContains -Name '字面子串存在' -Actual '标记[a*c]存在' -Expected '[a*c]'
+    CheckContains -Name '子串在第 200 字符之后' -Actual (('界' * 201) + '标记') -Expected '标记'
+    CheckContains -Name '空子串' -Actual '' -Expected ''
+} else {
+    Check -Name '布尔失败' -Passed $false -Actual '现有' -Expected '目标'
+    Check -Name '旧式失败' -Passed $false -Detail '原有说明'
+    Check -Name '空诊断失败' -Passed $false -Actual '' -Expected ''
+    Check -Name '实际为空' -Passed $false -Actual '' -Expected '非空'
+    CheckEqual -Name '区分大小写' -Actual 'READY' -Expected 'ready'
+    CheckContains -Name '通配符按字面处理' -Actual 'abc' -Expected 'a*c'
+    $prefix = '界' * 200
+    CheckContains -Name '比较完整文本并截断显示' -Actual ($prefix + '实') -Expected ($prefix + '期')
+}
+
+'@
+    $utf8Bom = [Text.UTF8Encoding]::new($true)
+    try {
+        $fixtureText = $verifyText.Insert($entryIndex, $criteria + "`n")
+        [IO.File]::WriteAllText($fixture, $fixtureText, $utf8Bom)
+
+        $passOutput = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $fixture -Scope code)
+        $passExit = $LASTEXITCODE
+        $passDetail = $passOutput -join ' / '
+        foreach ($name in @('布尔通过', '文本相等', '空值相等', '字面子串存在', '子串在第 200 字符之后', '空子串', '接口状态')) {
+            Check "$name 输出 PASS" ($passOutput -ccontains "PASS  $name") $passDetail
+        }
+        Check '成功退出码和汇总' (
+            $passExit -eq 0 -and $passOutput -ccontains 'VERIFY_PASS' -and
+            $passOutput[-1] -ceq 'ALL CHECKS PASSED'
+        ) $passDetail
+
+        $failOutput = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $fixture -Scope data)
+        $failExit = $LASTEXITCODE
+        $failDetail = $failOutput -join ' / '
+        $prefix = '界' * 200
+        $expectedFailures = [ordered]@{
+            'Check 同时显示两值' = 'FAIL 布尔失败 / 期望: 目标 / 实际: 现有'
+            'Check 省略两值保留原说明' = 'FAIL  旧式失败 原有说明'
+            'Check 两值为空保留简式' = 'FAIL  空诊断失败'
+            'Check 一侧为空仍显示两字段' = 'FAIL 实际为空 / 期望: 非空 / 实际: '
+            'CheckEqual 不等时显示两值' = 'FAIL 区分大小写 / 期望: ready / 实际: READY'
+            'CheckContains 按字面匹配并显示两值' = 'FAIL 通配符按字面处理 / 期望: a*c / 实际: abc'
+            'CheckContains 比较完整字符串且两值各截断到 200 字符' = "FAIL 比较完整文本并截断显示 / 期望: $prefix / 实际: $prefix"
+            '模板业务判据显示实际 JSON' = 'FAIL 数据内容：业务断言失败 / 期望: 非空 JSON 数组 / 实际: []'
+        }
+        foreach ($item in $expectedFailures.GetEnumerator()) {
+            Check $item.Key ($failOutput -ccontains $item.Value) $failDetail
+        }
+        Check '失败退出码和汇总计数' (
+            $failExit -eq 1 -and $failOutput -ccontains 'VERIFY_FAIL' -and
+            @($failOutput -clike 'FAIL *').Count -eq 8 -and $failOutput[-1] -ceq '8 项失败'
+        ) $failDetail
+
+        # 故意放过负对照，确认单条假绿和全部假绿都无法通过自检。
+        $predicate = '$passed = & $criterion.Test $value'
+        if (-not $verifyText.Contains($predicate)) { throw '找不到要替换的业务判据调用' }
+        foreach ($mutation in @(
+            @{ Name = '单条假绿'; Code = '$passed = $criterion.Scope -eq ''code'' -or (& $criterion.Test $value)'; Marker = 'SELFTEST_FAIL' }
+            @{ Name = '全部假绿'; Code = '$passed = $true'; Marker = 'SELFTEST_FAKE_GREEN' }
+        )) {
+            [IO.File]::WriteAllText($fixture, $verifyText.Replace($predicate, $mutation.Code), $utf8Bom)
+            $output = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $fixture -SelfTest)
+            $status = $LASTEXITCODE
+            Check "SelfTest 拦截$($mutation.Name)" (
+                $status -eq 1 -and $output[-1] -ceq $mutation.Marker
+            ) ($output -join ' / ')
+        }
+    } finally {
+        [IO.File]::Delete($fixture)
+    }
 }
 
 if ($script:failCount -gt 0) {

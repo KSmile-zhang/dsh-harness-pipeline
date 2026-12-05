@@ -101,6 +101,13 @@ if (-not $automatic) {
 }
 if ($RouteOnly) { return $Agent }
 
+# 只检查工单标题和原始正文，DryRun 和实际派单共用此告警。
+if ($Agent -eq 'claude' -and $Perm -eq 'workspace' -and
+    (-not $autoAgent -or -not $PSBoundParameters.ContainsKey('Perm')) -and
+    "$Title`n$Task" -imatch 'npm|pnpm|yarn|node |node\.|npx|vite|webpack|rollup|build|安装依赖|依赖安装|打包') {
+  Write-Output 'WARN  Claude 在 workspace 下跑不了 npm install / node（会卡在批准），前端与构建类任务请改用 -Perm full'
+}
+
 $stageEntries = @($Stage -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 if ($Agent -eq 'claude' -and $Perm -eq 'read-only' -and $stageEntries.Count -eq 0) {
   [Console]::Error.WriteLine('Claude 只读派单缺少 -Stage。请加 -Stage 把要审的东西复制进 lab；或在本机 danger-full-access 下改用 -Perm full，并在工单里写死「只读，不许改」。')

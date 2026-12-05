@@ -19,6 +19,45 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+$script:failCount = 0
+
+function Check {
+    param([string]$Name, [bool]$Passed, [string]$Detail, [string]$Actual, [string]$Expected)
+
+    if ($Passed) {
+        Write-Output "PASS  $Name"
+        return
+    }
+
+    $script:failCount++
+    if ($Expected -ne '' -or $Actual -ne '') {
+        Write-Output "FAIL $Name / 期望: $Expected / 实际: $Actual"
+    } elseif ($Detail -ne '') {
+        Write-Output "FAIL  $Name $Detail"
+    } else {
+        Write-Output "FAIL  $Name"
+    }
+}
+
+function CheckEqual {
+    param([string]$Name, [string]$Actual, [string]$Expected)
+
+    $passed = [string]::Equals($Actual, $Expected, [StringComparison]::Ordinal)
+    Check -Name $Name -Passed $passed -Actual $Actual -Expected $Expected
+}
+
+function CheckContains {
+    param([string]$Name, [string]$Actual, [string]$Expected)
+
+    # 先比较完整字符串，再限制失败时显示的字符数。
+    $passed = $Actual.Contains($Expected)
+    if (-not $passed) {
+        $Actual = $Actual.Substring(0, [Math]::Min($Actual.Length, 200))
+        $Expected = $Expected.Substring(0, [Math]::Min($Expected.Length, 200))
+    }
+    Check -Name $Name -Passed $passed -Actual $Actual -Expected $Expected
+}
+
 function Invoke-Py {
     param([string[]]$Arguments)
 
@@ -50,49 +89,57 @@ function Invoke-Criteria {
     param([string]$SelectedScope, [scriptblock]$Probe)
 
     $criteria = @(
-        @{ Scope = 'code'; Name = '接口状态'; Test = { param($json) $json.status -is [string] -and $json.status -ceq 'ok' } }
-        @{ Scope = 'data'; Name = '数据内容'; Test = { param($json) $json.items -is [array] -and $json.items.Count -gt 0 } }
+        @{ Scope = 'code'; Name = '接口状态'; Field = 'status'; Expected = '"ok"'; Test = { param($value) $value -is [string] -and $value -ceq 'ok' } }
+        @{ Scope = 'data'; Name = '数据内容'; Field = 'items'; Expected = '非空 JSON 数组'; Test = { param($value) $value -is [array] -and $value.Count -gt 0 } }
     )
-    $failures = [System.Collections.Generic.List[string]]::new()
     foreach ($criterion in ($criteria | Where-Object { $SelectedScope -eq 'all' -or $_.Scope -eq $SelectedScope })) {
         $result = & $Probe $criterion.Scope
         if ($result.ExitCode -ne 0) {
-            $failures.Add("$($criterion.Name)：子命令退出码 $($result.ExitCode)")
+            Check -Name "$($criterion.Name)：子命令退出码 $($result.ExitCode)" -Passed $false
+            continue
+        }
+        try {
+            if ([string]::IsNullOrWhiteSpace($result.Stdout)) { throw 'stdout 为空' }
+            $json = ConvertFrom-Json -InputObject $result.Stdout -ErrorAction Stop
+        } catch {
+            Check -Name "$($criterion.Name)：JSON 解析失败（$($_.Exception.Message)）" -Passed $false
+            continue
+        }
+        $value = $json.($criterion.Field)
+        $passed = & $criterion.Test $value
+        if ($passed) {
+            Check -Name $criterion.Name -Passed $true
         } else {
-            $parsed = $false
-            try {
-                if ([string]::IsNullOrWhiteSpace($result.Stdout)) { throw 'stdout 为空' }
-                $json = ConvertFrom-Json -InputObject $result.Stdout -ErrorAction Stop
-                $parsed = $true
-            } catch {
-                $failures.Add("$($criterion.Name)：JSON 解析失败（$($_.Exception.Message)）")
-            }
-            if ($parsed -and -not (& $criterion.Test $json)) {
-                $failures.Add("$($criterion.Name)：业务断言失败")
-            }
+            # Windows PowerShell 的 ConvertTo-Json 对空值没有输出。
+            $actual = if ($null -eq $value) { 'null' } else { ConvertTo-Json -InputObject $value -Compress }
+            Check -Name "$($criterion.Name)：业务断言失败" -Passed $false -Expected $criterion.Expected -Actual $actual
         }
     }
-    $failures
 }
 
 if ($SelfTest) {
-    $failures = @(Invoke-Criteria -SelectedScope all -Probe {
+    # 只接受预期的两条业务失败，并用有效样本验证正对照。
+    $negative = @(Invoke-Criteria -SelectedScope all -Probe {
         [pscustomobject]@{ ExitCode = 0; Stdout = '{}' }
     })
-    if ($failures.Count -eq 0) {
+    $negative
+    if ($script:failCount -eq 0) {
         Write-Output 'SELFTEST_FAKE_GREEN'
         exit 1
     }
 
-    $expected = @('接口状态：业务断言失败', '数据内容：业务断言失败')
-    $unexpected = @(Compare-Object -ReferenceObject $expected -DifferenceObject $failures -CaseSensitive)
-    $positiveFailures = @(Invoke-Criteria -SelectedScope all -Probe {
+    $expected = @(
+        'FAIL 接口状态：业务断言失败 / 期望: "ok" / 实际: null'
+        'FAIL 数据内容：业务断言失败 / 期望: 非空 JSON 数组 / 实际: null'
+    )
+    $unexpected = @(Compare-Object -ReferenceObject $expected -DifferenceObject $negative -CaseSensitive)
+    $script:failCount = 0
+    $positive = @(Invoke-Criteria -SelectedScope all -Probe {
         [pscustomobject]@{ ExitCode = 0; Stdout = '{"status":"ok","items":["sample"]}' }
     })
-    $failures | ForEach-Object { Write-Output "FAIL  $_" }
-    if ($unexpected.Count -ne 0 -or $positiveFailures.Count -ne 0) {
+    if ($unexpected.Count -ne 0 -or $script:failCount -ne 0) {
         $unexpected | ForEach-Object { Write-Output "自检差异 $($_.SideIndicator) $($_.InputObject)" }
-        $positiveFailures | ForEach-Object { Write-Output "正对照失败  $_" }
+        $positive | Where-Object { $_ -clike 'FAIL *' } | ForEach-Object { Write-Output "正对照失败  $_" }
         Write-Output 'SELFTEST_FAIL'
         exit 1
     }
@@ -102,14 +149,15 @@ if ($SelfTest) {
 }
 
 $implementation = Join-Path $ProjectRoot 'implementation.py'
-$failures = @(Invoke-Criteria -SelectedScope $Scope -Probe {
+Invoke-Criteria -SelectedScope $Scope -Probe {
     param($layer)
     Invoke-Py -Arguments @($implementation, $layer)
-})
-if ($failures.Count -ne 0) {
-    $failures | ForEach-Object { Write-Output "FAIL  $_" }
+}
+if ($script:failCount -ne 0) {
     Write-Output 'VERIFY_FAIL'
+    Write-Output "$script:failCount 项失败"
     exit 1
 }
 Write-Output 'VERIFY_PASS'
+Write-Output 'ALL CHECKS PASSED'
 exit 0

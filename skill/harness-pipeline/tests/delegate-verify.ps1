@@ -81,6 +81,27 @@ try {
   Check '默认 cwd 是 copy' ($out -ccontains 'COPY_MODE copy')
   Check '无 .git 显示指定状态' ($out -ccontains 'GIT_STATUS (not a git repo)')
 
+  $workspaceWarning = 'WARN  Claude 在 workspace 下跑不了 npm install / node（会卡在批准），前端与构建类任务请改用 -Perm full'
+
+  $out = & $delegate -Title '运行 NPM' -Task 核对 -Agent claude -Perm workspace -Lab sample
+  Check 'Claude workspace 标题命中时输出一次告警' (@($out -ceq $workspaceWarning).Count -eq 1)
+  Check 'Claude workspace 告警后仍然派单' ($capture.Request.perm -eq 'workspace' -and ($out -ccontains 'DELEGATED  TASK-01.md'))
+
+  $out = & $delegate -Title 评审 -Task 核对 -Target 'build.js' -Agent claude -Perm workspace -Lab sample
+  Check '只有目标路径命中时无告警' (-not ($out -match '^WARN '))
+
+  $out = & $delegate -Title 评审 -Task '运行 npm install' -Agent codex -Perm workspace -Lab sample
+  Check 'Codex workspace 命中时无告警' (-not ($out -match '^WARN '))
+
+  $out = & $delegate -Title 评审 -Task '运行 npm install' -Agent claude -Perm full -Lab sample
+  Check 'Claude 显式 full 命中时无告警' (-not ($out -match '^WARN '))
+
+  $out = & $delegate -Title '更新页面' -Task '运行 `node.js`' -Agent auto -Lab sample
+  Check 'auto 路由到 Claude 且默认 workspace 时告警' ($capture.Request.agent -eq 'claude' -and $capture.Request.perm -eq 'workspace' -and @($out -ceq $workspaceWarning).Count -eq 1)
+
+  $out = & $delegate -Title 评审 -Task '安装依赖' -Agent claude -Perm workspace -Lab sample -DryRun
+  Check 'DryRun 正文命中时输出一次告警并继续' ($LASTEXITCODE -eq 0 -and @($out -ceq $workspaceWarning).Count -eq 1 -and ($out -match '^DRYRUN .*perm=workspace'))
+
   $capture.Cwd = $nested.FullName
   $out = & $delegate -Title 测试 -Task 核对 -Agent codex -Lab sample -Cwd $nested.FullName
   Check '显式 lab 子目录是 copy' ($out -ccontains 'COPY_MODE copy')

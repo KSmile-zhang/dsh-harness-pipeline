@@ -246,7 +246,7 @@ whenToUse: 任何"要动文件 / 要跑命令 / 要读超过 100 行 / 要批量
 ### 权限
 
 - 默认 `-Perm workspace`：只改 lab 内文件，足够写 Vue / HTML / CSS。
-- 要**跑构建、装依赖**（`npm install`、`vite build`）才升到 `-Perm full`，并在工单里写明原因。
+- 要**跑构建、装依赖**（`npm install`、`vite build`）时，首次派单就给 `-Perm full`，并在工单里写明需要执行的命令。
 
 ### 验收怎么写：把"好看"翻译成可断言的清单
 
@@ -339,6 +339,8 @@ whenToUse: 任何"要动文件 / 要跑命令 / 要读超过 100 行 / 要批量
 
 ## 快速派单
 
+重构或抽包工单使用 `templates\TASK-template-refactor.md`。若当前 lab 尚未配发该模板，按下文「换方案 / 重构 / 数据类任务」填写基线路径、比对字段、禁改脚本和重跑命令。
+
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.dsh\skills\harness-pipeline\scripts\delegate.ps1" `
   -Title "一句话标题" `
@@ -352,7 +354,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.dsh\skill
 
 | 参数 | 作用 |
 |---|---|
-| `-Perm read-only\|workspace\|full` | 只读 / 只能改工作目录 / 不沙箱不审批。只读评审需要 `full` 时，工单写明「只读，不许改」 |
+| `-Perm read-only\|workspace\|full` | 只读 / 只能改工作目录 / 不沙箱不审批。Claude 前端构建首次派单就给 `-Perm full`。只读评审需要 `full` 时，工单写明「只读，不许改」 |
 | `-Lab <名字>` | 不给就按时间自动生成 `run-MMdd-HHmm`；**目录不存在会自动创建** |
 | `-Cwd <绝对路径>` | 留空 = 在 lab 副本里跑；填了 = 直接改那个项目 |
 | `-Verify "<命令行>"` | 父预置的验收脚本；会写进 TASK 的「边界」和「验收」，并注明禁止修改脚本本身 |
@@ -436,6 +438,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.dsh\skill
 
 - **构建下载**。构建机首次拉 Gradle/AGP 时，默认源可能造成长时间等待。
   先测速，慢就换镜像，Gradle 用腾讯镜像，AGP 用阿里镜像。
+
+## 换方案 / 重构 / 数据类任务（2026-12-04 第二阶段）
+
+- **用户改主意时先问清七项**。在工单中记录形态（skill / app / 服务）、规模（数据量与并发）、是否用 LLM、数据库选型、许可、性能目标、部署方式。沿用用户已给的答案，补问缺项，七个答案齐全再派单。
+- **选型按候选顺序评估**。先看用户点名的候选，再看其余候选。把每个候选能用在哪一段、还有哪些缺口写进决策记录。都无法满足整体需求时，明确告诉用户「没有现成的」。
+- **重构或抽包前冻结基线**。把代表性输入和旧实现对应的输出冻结为 `baseline/` 快照。每轮用相同输入运行新实现，按稳定标识逐条比对关键字段。把旧回归脚本的路径列入禁改清单，每轮重跑并保留输出。
+- **数据导入先勘察**。按来源统计真实条数，再写验收阈值。为海外数据集预留镜像，把许可与来源写进记录字段。对自由文本字段定期用 `length()` 检查长度分布，抽查空值和异常长短的样本。
+- **长任务按批增量落盘**。每批写完可独立读取的结果后再更新进度。发生 abort 时，已完成批次的半成品可用，续跑从最后完成的批次之后开始。
+- **验收先对抗自己**。先看样本再写判据。例如，先抽查同名记录的标识与来源，再决定「同名即脏数据」是否成立。每个断言打印「期望 vs 实际」，字段有差异时同时打印样本标识。
+- **交付前查默认配置**。按交付方式加载默认配置，核对 mock 和测试服务开关（如 `VITE_USE_MOCK=0`），用一次请求确认最终地址指向真实服务。
+- **Claude 前端构建权限**。`-Perm workspace` 跑不了 `npm install` 或 `node`。工单需要安装依赖、执行 Node 脚本或构建时，一开始就给 `-Perm full`。
 
 ## 运行中转向（中途改需求）
 

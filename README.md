@@ -46,11 +46,13 @@ skill/harness-pipeline/
   scripts/merge-labs.ps1   并行 lab 的文件集断言 + overlay + 合并后验收
   scripts/check-scope.ps1  收单校验：可改清单 vs 实际改动，越界打印 SCOPE_VIOLATION 并 exit 2
   scripts/fanout.ps1       一份任务清单 → 并行派出多个 worker（Codex/Claude 混合）
-  templates/verify-template.ps1   通用验收骨架：-SelfTest 最小可失败性、Invoke-Py 保留 stderr、-Scope 分层
-  templates/TASK-template-corpus.md  资料库/语料类工单模板（原料清单、库外探针、行数对账）
+  templates/verify-template.ps1   通用验收骨架：-SelfTest 最小可失败性、CheckEqual/CheckContains 打印「期望 vs 实际」、Invoke-Py 保留 stderr、-Scope 分层
+  templates/TASK-template-corpus.md  资料库/语料类工单模板（先勘察、许可、镜像、增量落盘、实际值对账）
+  templates/TASK-template-refactor.md 重构/抽包工单模板（冻结基线 → 拆模块 → 逐条比对关键字段）
   templates/android/build-android-ecs.sh  在 Linux 构建机打 Android 包（镜像切换、CRLF、软链、内存限制）
-  tests/                   十三套回归：fanout / selection / template / skill / round2 / doc-review / prereview /
-                           docs-followup / delegate / wait-run / scope / android-templates / feedback-1204（共 269 项断言）
+  tests/                   十六套回归：fanout / selection / template / skill / round2 / doc-review / prereview /
+                           docs-followup / delegate / wait-run / scope / android-templates / feedback-1204 /
+                           refactor-template / corpus-template / feedback-14（共 328 项断言）
   templates/               工单模板、评审 prompt、Android 验收与模拟器脚本
 plugins/harness-board/     跨 harness 看板（DSH 插件）
 docs/                      三份真实项目复盘（八场景插画 / 古文触类旁通 / 19 run 的 duo 复盘）
@@ -97,7 +99,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.dsh\skill
 - **权限三档**：`read-only` / `workspace` / `full`，分别映射到两家 CLI 的原生沙箱参数；`full` 只在装依赖、访问网络、改仓库外文件时用。
 - **按任务路由**：`-Agent auto` 时，前端/设计类任务（页面、界面、样式、布局、组件、动效、响应式、Figma、Tailwind、Vue/React…）路由到 **Claude**，其余交给 **Codex**；显式 `-Agent codex|claude` 永远优先。路由只读**净化后**的标题与正文——引号、「」、《》、反引号、代码块里的领域词（比如数据字段叫「图像与器物」）不参与匹配，不会被误判成图像任务。
 - **并行 + 合并**：两份 lab 各改不同文件时才能并行，`merge-labs.ps1` 会先断言文件集不相交，再 overlay 到第三份 lab 并重跑验收——"各自通过"不等于"合起来通过"。并行单的工单必须写**"禁止改"清单**（只写"只改 Z"会被另一个 worker 顺手改掉共同文件）；`MANIFEST` 是 cwd 全量差异，**不能归因到单个 run**；合并后还要做一次**"文档 vs 实现"对账**——`merge-labs` 只能查文件集，查不了语义。
-- **验收先于执行**：父级先写 `verify.ps1` 并跑一次**红灯基线**（`-SelfTest` 在空实现上必须红），否则无法区分"脚本太严"和"实现太差"；假绿是比 worker 误报更危险的失败。
+- **验收先于执行**：父级先写 `verify.ps1` 并跑一次**红灯基线**（`-SelfTest` 在空实现上必须红），否则无法区分"脚本太严"和"实现太差"；假绿是比 worker 误报更危险的失败。断言还要能**对抗自己**：`CheckEqual` / `CheckContains` 失败时打印「期望 vs 实际」，判据（如"同名即脏数据"）必须先看样本再写。
+- **重构先冻结基线**：`TASK-template-refactor.md` 要求把旧输出冻结到 `baseline/`，拆完模块逐条比对 `id|confidence|score`，旧回归脚本列为禁改并每轮重跑——"改完了像不像原来"要有证据。
 
 还有两个"自动化检查点"：
 
@@ -130,7 +133,7 @@ Worker 的进程收尾固定约 10s（与沙箱档位无关），所以父侧用
 ## 文档
 
 - [`docs/PIPELINE-FEEDBACK.md`](docs/PIPELINE-FEEDBACK.md) —— 从真实项目里回收的 6 条反馈与落地情况（项目细节已泛化）。
-- [`docs/PIPELINE-FEEDBACK-guwen.md`](docs/PIPELINE-FEEDBACK-guwen.md) —— 古文触类旁通项目：并行扇出、前端路由、§13 第二轮并行派单。
+- [`docs/PIPELINE-FEEDBACK-guwen.md`](docs/PIPELINE-FEEDBACK-guwen.md) —— 古文项目：并行扇出、前端路由、§13 第二轮并行派单、§14 从 skill 到知识库（重构基线、数据勘察、验收自我对抗）。
 - [`docs/PIPELINE-FEEDBACK-2026-12-04.md`](docs/PIPELINE-FEEDBACK-2026-12-04.md) —— 19 个 run 的复盘：产物根目录、只读评审权限、flaky e2e、越界改文件、`node_modules` 联接、`pkill` 自杀、Android 构建细节。
 
 ## 许可
