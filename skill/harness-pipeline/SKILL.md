@@ -258,6 +258,19 @@ whenToUse: 任何"要动文件 / 要跑命令 / 要读超过 100 行 / 要批量
 - **截图对比**：指定视口宽度截图，派 Claude 与基线逐张对比，差异超阈值要给出说明。父级只读结构化结论，按「验收阶梯」安排人眼终审。
 - 给 Claude 的工单**不挂 `-Verify`**。只读评审跑不了验收脚本，报告会带“未验收”。父级执行脚本并记录输出。需要 Claude 自测时用 `-Perm workspace`，在正文写明只读检查命令。
 
+### 静态资产一单交付
+
+把 AI 素材生成、压缩和性能基线量测交给同一个 worker，在同一份项目副本完成。派单时用 `$assetWorktree` 指向项目副本，用 `$assetScope` 列出可改和禁止改的文件，用 `$assetTask` 填写以下内容，并确认该 worker 能调用工单中指定的生成工具和项目命令。
+
+1. 写明素材用途、生成工具、输出路径、格式和尺寸。用项目现有的量测命令记录替换前的性能基线。
+2. 生成素材并按工单指定的命令或参数压缩，把压缩后的素材接入页面。记录压缩前后的文件体积。
+3. 用同一命令、页面、视口和构建模式复测。把最终素材路径、压缩前后体积、性能指标的基线与复测值、命令和退出码写入 `RESULT.md`。量测未完成时写明阻断项。
+
+```powershell
+.\scripts\delegate.ps1 -Title '前端静态图像素材交付' -Cwd $assetWorktree `
+  -Target $assetScope -Task $assetTask -Agent claude -Perm full
+```
+
 ### 与 Codex 的分工
 
 - **Claude**：设计 + 前端实现（组件、样式、交互）。
@@ -653,7 +666,7 @@ Claude Code 把 `ANTHROPIC_BASE_URL` 当作 API 根，自己再拼 `/v1/messages
 
 4. 同标题的 open issue 会变成「追加评论」，不会刷重复 issue；命中任何 key 会被脚本直接拒绝（exit 4）。
 
-反方向也成立：仓库里**任何 open issue 都是待修工单**（不要求标签；已打 `needs-human` 或已关闭的会跳过），用 `scripts\fix-issue.ps1 -Auto` 自动挑编号最小的一个，或 `-Issue <n>` 指定；脚本会派 Codex 修、跑 `tests\*-verify.ps1` 验收、提交推送、回帖关单。反馈类 issue（`feedback` 标签或含「建议/改进/痛点」小节）只挑最小可落地的一条实现。
+反方向也成立：仓库里**任何 open issue 都是待修工单**（不要求标签；已打 `needs-human` 或已关闭的会跳过），用 `scripts\fix-issue.ps1 -Auto` 自动挑编号最小的一个，或 `-Issue <n>` 指定；脚本会派 Codex 修、跑 `tests\*-verify.ps1` 验收、提交推送、回帖关单。反馈类 issue（`feedback` 标签或含「建议/改进/痛点」小节）按清单分轮推进：一轮只落地一条，worker 在结果末行写 `PROGRESS 已完成=<n> 剩余=<m>`，`m>0` 时脚本只评论进度、issue 保持 open（输出 `PARTIAL #n`），`m=0` 才关单。定时任务每天 12/14/16/18/20/22 点各跑一次 `-Auto`。
 
 ## 便宜档
 
