@@ -11,3 +11,5 @@ Thumbs.db
 RESULT*.md
 TASK-*.md
 REVIEW-*.md
+# 模板本身要入库（上面的 TASK-*.md 只管流水线产物）
+!skill/harness-pipeline/templates/TASK-template*.md
