@@ -271,7 +271,7 @@ whenToUse: 任何"要动文件 / 要跑命令 / 要读超过 100 行 / 要批量
 ```powershell
 .\scripts\delegate.ps1 -Title "评审登录页" -Lab lab-review `
   -Stage "candidate=C:\dsh-lab\lab-ui" `
-  -Task "只读。读 candidate/RESULT.md、candidate/src/Login.vue，逐条核对断点/交互态/无障碍清单。" `
+  -Task "只读。读 candidate/RESULT.md、candidate/src/Login.vue，逐条核对断点/交互态/无障碍清单。对可见缺陷逐项报告截图相对路径、视口宽高和缺陷矩形 (x, y, width, height)，以原始截图左上角为原点，单位为截图像素。无法定位时写明原因。" `
   -Agent claude -Perm read-only -WaitSeconds 240
 ```
 
@@ -435,6 +435,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.dsh\skill
 
 - **视觉评审**。本模型不能读图，截图和视觉差异由 Claude 核对。
   视觉评审和截图验收必须派 Claude，父级只读包含截图路径、逐项结论和阻断项的结构化结论。
+  每项可见缺陷同时记录截图相对路径、视口宽高（CSS 像素）和缺陷矩形 `(x, y, width, height)`（原始截图像素，以截图左上角为原点）。无法可靠定位时写明原因。
 
 - **构建下载**。构建机首次拉 Gradle/AGP 时，默认源可能造成长时间等待。
   先测速，慢就换镜像，Gradle 用腾讯镜像，AGP 用阿里镜像。
