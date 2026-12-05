@@ -174,7 +174,8 @@ if ($DocReview) {
   }
   $scopeText = [System.Text.StringBuilder]::new()
   foreach ($scopeFile in $scopeFiles) {
-    if ($scopeFile.Length -gt 2MB) { continue }
+    # 运行日志可能记录了缺失符号，不能用日志正文证明符号存在。
+    if ($scopeFile.Extension -eq '.log' -or $scopeFile.Length -gt 2MB) { continue }
     [void]$scopeText.AppendLine([string](Get-Content -LiteralPath $scopeFile.FullName -Raw -Encoding UTF8 -ErrorAction SilentlyContinue))
   }
   $scopeText = $scopeText.ToString()

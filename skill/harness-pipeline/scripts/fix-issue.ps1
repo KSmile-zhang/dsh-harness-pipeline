@@ -141,6 +141,9 @@ $boundary
 先运行 tests\ 下的全部测试，再运行 issue 中列出的复现命令。
 在最终结果的「## 验收结果」一节写明执行的命令、结果和阻断项。遇到阻断时停止并报告。
 
+在最终结果的**最后一行**写：`PROGRESS 已完成=<本次落地条数> 剩余=<本文档里仍然值得做但本次没做的条数>`。
+剩余 > 0 时父级会让 issue 保持 open 并在下一轮继续，所以你不需要一次做完；剩余 = 0 才会关单。
+
 ## 原 issue
 
 #$Issue $title
@@ -266,8 +269,26 @@ $body
     $summary = $Matches[1].Trim()
   }
   if ($summary.Length -gt 1800) { $summary = $summary.Substring(0, 1800) + '…' }
+
+  # 反馈类 issue 是清单：一轮只做一条，worker 必须回报还剩几条未做。
+  # 有剩余就保持 open，下一轮继续；只有剩余=0 才关单。
+  $remaining = 0
+  if ($isFeedback) {
+    if ($result -match '(?m)^\s*PROGRESS[^\r\n]*?剩余\s*[=:：]?\s*(\d+)') {
+      $remaining = [int]$Matches[1]
+    } else {
+      Write-Output 'WARN worker 没有回报 PROGRESS 剩余条数，按 0 处理（可能提前关单）'
+    }
+  }
+
   $comment = "已修：$sha`n`n验收摘要`n`n$summary"
   Invoke-GhChecked '发送修复评论失败' @('issue', 'comment', $Issue, '--repo', $Repo, '--body', $comment) | Out-Null
+  if ($isFeedback -and $remaining -gt 0) {
+    $left = "本轮只落地了一条，issue 保持 open；预计还剩 $remaining 条，下一轮继续。如果某条你认为不该做或做不了，直接在那条下面回一句话，父级会跳过。"
+    Invoke-GhChecked '发送进度评论失败' @('issue', 'comment', $Issue, '--repo', $Repo, '--body', $left) | Out-Null
+    Write-Output "PARTIAL #$Issue $sha 剩余=$remaining"
+    exit 0
+  }
   Remove-NeedsHumanLabel
   Invoke-GhChecked '关闭 issue 失败' @('issue', 'close', $Issue, '--repo', $Repo) | Out-Null
   Write-Output "FIXED #$Issue $sha"

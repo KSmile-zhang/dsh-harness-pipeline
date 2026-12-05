@@ -191,4 +191,9 @@ Write-Output 'status    : failed  exit=9'
   }
 }
 
+  $fixSource = Get-Content -LiteralPath $fixPath -Raw -Encoding UTF8
+  Assert-Check ($fixSource.Contains('PROGRESS')) 'TASK 要求 worker 回报 PROGRESS 剩余条数'
+  Assert-Check ($fixSource.Contains('PARTIAL #')) '还有剩余时输出 PARTIAL 并保持 open'
+  Assert-Check ($fixSource.Contains('$remaining -gt 0')) '剩余判定为 > 0 才不关单'
+
 Write-Output 'VERIFY_PASS'
