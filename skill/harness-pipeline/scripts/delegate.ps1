@@ -1,7 +1,7 @@
 ﻿param(
   [Parameter(Mandatory = $true)][string]$Title,
   [Parameter(Mandatory = $true)][string]$Task,
-  [ValidateSet('codex', 'claude', 'auto')][string]$Agent = 'auto',
+  [ValidateSet('codex', 'claude', 'minimax', 'auto')][string]$Agent = 'auto',
   [string]$Lab = '',
   [string]$Target = '',
   [string]$Cwd = '',
@@ -60,7 +60,7 @@ function Resolve-AgentRoute {
   param([string]$Text)
   $keywords = '前端|页面|界面|样式|布局|排版|配色|视觉|组件|交互|动效|动画|响应式|设计稿|(?<![a-z])(?:UI|UX|CSS|Figma|Tailwind|HTML|Vue|React|SFC)(?![a-z])'
   if ($Text -imatch $keywords) {
-    return @{ Agent = 'claude'; Reason = '前端/设计类交给 Claude' }
+    return @{ Agent = 'minimax'; Reason = '前端/设计类交给 MiniMax' }
   }
   return @{ Agent = 'codex'; Reason = '执行类默认 Codex' }
 }
@@ -79,16 +79,31 @@ $tiers = @{
   claude = @{ low = 'claude-haiku-5-5'; mid = 'claude-sonnet-5-5'; high = 'claude-opus-5-5'; 'high+' = 'claude-fable-5-1' }
 }
 $available = @($tiers.codex.Values) + @($tiers.claude.Values) + 'gpt-6.1-terra' | Sort-Object -Unique
-$Model = $Model.Trim().ToLowerInvariant()
+$Model = $Model.Trim()
 $automatic = $Model -eq 'auto'
-if (-not $automatic) {
+$miniModel = $Model -match '^(flash|m3[.-]1|m3|m4)$|MiniMax'
+if ($autoAgent -and $miniModel) {
+  $Agent = 'minimax'
+  $route.Reason = '显式 MiniMax 模型'
+}
+if ($Agent -eq 'minimax' -and ($miniModel -or $automatic -or -not $autoAgent)) {
+  # 前端任务写死 MiniMax-M4：其他 MiniMax 模型实测效果不行，一律拒绝。
+  if ($Model -match '^(auto|flash|m3[.-]1|m3|m4)$' -or $Model -match '^MiniMax-M4$') {
+    $Model = 'MiniMax-M4'
+    $route.Reason = '前端任务固定 MiniMax-M4'
+  } else {
+    [Console]::Error.WriteLine("MiniMax 前端任务只允许 MiniMax-M4（其他模型效果不行）。可用别名：auto, flash, m3, m4")
+    exit 2
+  }
+} elseif (-not $automatic) {
+  $Model = $Model.ToLowerInvariant()
   if ($Model -match '^(opus|sonnet|haiku)-?5[.-]5$') {
     $Model = 'claude-' + $Matches[1] + '-5-5'
   } elseif ($Model -eq 'fable-5-1') {
     $Model = 'claude-fable-5-1'
   }
   if ($Model -notin $available) {
-    [Console]::Error.WriteLine("未知模型 '$Model'。可用模型：auto, " + ($available -join ', '))
+    [Console]::Error.WriteLine("未知模型 '$Model'。可用模型：auto, flash, m3, m4, MiniMax-M4, " + ($available -join ', '))
     exit 2
   }
   if ($Model -like 'claude-*' -and $autoAgent) {
@@ -179,7 +194,9 @@ if (-not (Test-Path $labDir)) {
 }
 
 $reason = '显式指定模型'
-if ($automatic) {
+if ($automatic -and $Agent -eq 'minimax') {
+  $reason = '前端任务固定 MiniMax-M4'
+} elseif ($automatic) {
   $selection = Select-TaskModel "$Title`n$Task`n$Target`n$Verify" $routeText $labDir
   $Model = $tiers[$Agent][$selection.Tier]
   $reason = $selection.Reason
@@ -225,8 +242,8 @@ $boundary = @(
   '- 禁止改：<占位>（只写"只改 Z"不够，必须列禁止列表）'
 ) -join "`n"
 $acceptance = $Verify
-if ($Agent -eq 'claude' -and $Verify.Trim()) {
-  Write-Output 'WARN  Claude 只读评审跑不了验收，-Verify 已改写为「父级验收」'
+if ($Agent -ne 'codex' -and $Verify.Trim()) {
+  Write-Output "WARN  $Agent 跑不了验收脚本，-Verify 已改写为「父级验收」"
   $acceptance = "父级验收：$Verify"
   # Host 会把非空 verify 渲染成 worker 必跑命令。
   $Verify = ''

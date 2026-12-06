@@ -26,8 +26,9 @@ function parseArgs(argv) {
 }
 
 const args = parseArgs(process.argv);
+const usesClaudeCli = ['claude', 'minimax'].includes(args.agent);
 if (!args['prompt-file'] || !args.log) {
-  console.error('usage: run-agent.mjs --agent codex|claude --cwd DIR --prompt-file FILE --log FILE [--model M] [--perm P]');
+  console.error('usage: run-agent.mjs --agent codex|claude|minimax --cwd DIR --prompt-file FILE --log FILE [--model M] [--perm P]');
   process.exit(2);
 }
 
@@ -70,20 +71,21 @@ const emitOnce = (key, line) => {
 function permissionFlags() {
   const raw = String(args.perm || '').trim();
   const native = raw !== '' && !['read-only', 'readonly', 'workspace', 'full'].includes(raw);
-  if (native) return args.agent === 'claude' ? ['--permission-mode', raw] : ['-s', raw];
+  if (native) return usesClaudeCli ? ['--permission-mode', raw] : ['-s', raw];
   const tier = raw === 'read-only' || raw === 'readonly' ? 'read-only' : raw === 'full' ? 'full' : 'workspace';
-  if (args.agent === 'claude') {
+  if (usesClaudeCli) {
     return ['--permission-mode', tier === 'read-only' ? 'dontAsk' : tier === 'full' ? 'bypassPermissions' : 'acceptEdits'];
   }
   return ['-s', tier === 'read-only' ? 'read-only' : tier === 'full' ? 'danger-full-access' : 'workspace-write'];
 }
 
 function buildCommand() {
-  if (args.agent === 'claude') {
+  if (usesClaudeCli) {
     const a = ['claude', '-p', '--output-format', 'stream-json', '--verbose'];
     // 续跑：在同一会话上继续，省掉重新读文件的那几轮
     if (args.resume) a.push('--resume', args.resume);
-    if (args.model) a.push('--model', args.model);
+    // MiniMax selects the exact model via ANTHROPIC_MODEL, outside the shell command.
+    if (args.model && args.agent === 'claude') a.push('--model', args.model);
     a.push(...permissionFlags());
     return a.join(' ');
   }
@@ -113,7 +115,7 @@ const command = buildCommand();
  */
 function childEnv() {
   const env = { ...process.env, NO_COLOR: '1', FORCE_COLOR: '0' };
-  if (args.agent !== 'claude') return env;
+  if (!usesClaudeCli) return env;
   try {
     const p = path.join(os.homedir(), '.claude', 'settings.json');
     const cfg = JSON.parse(fs.readFileSync(p, 'utf8'));
@@ -122,6 +124,41 @@ function childEnv() {
     }
   } catch (e) {
     emit(`⚠️ 读 ~/.claude/settings.json 失败（沿用宿主环境）：${e.message}`);
+  }
+  if (args.agent === 'minimax') {
+    const file = path.join(process.env.USERPROFILE || os.homedir(), '.dsh', 'secrets', 'minimax.json');
+    let config;
+    try {
+      config = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+    } catch { /* Report only the path, never the contents of a secrets file. */ }
+    if (!config || typeof config.apiKey !== 'string' || !config.apiKey.trim() ||
+        typeof config.baseUrl !== 'string' || !config.baseUrl.trim()) {
+      console.error(`MINIMAX_CONFIG_MISSING ${file}`);
+      process.exit(2);
+    }
+    // 前端任务写死 MiniMax-M4：其他 MiniMax 模型实测效果不行，一律拒绝。
+    // 模型只由 --model 决定（缺省 auto），不再读取 minimax.json 的 model 字段，避免旧配置把非 M4 带进来。
+    const model = (args.model || 'auto').trim();
+    if (/^(auto|flash|m3(?:\.1|-1)?|m4|minimax-m4)$/i.test(model)) args.model = 'MiniMax-M4';
+    else if (/minimax/i.test(model)) {
+      console.error(`MINIMAX_MODEL_NOT_ALLOWED ${model}（前端任务只允许 MiniMax-M4）`);
+      process.exit(2);
+    } else {
+      console.error('可用模型：auto, flash, m3, m4, MiniMax-M4');
+      process.exit(2);
+    }
+    Object.assign(env, {
+      ANTHROPIC_BASE_URL: config.baseUrl,
+      ANTHROPIC_AUTH_TOKEN: config.apiKey,
+      ANTHROPIC_API_KEY: config.apiKey,
+      ANTHROPIC_MODEL: args.model,
+      ANTHROPIC_DEFAULT_SONNET_MODEL: args.model,
+      ANTHROPIC_DEFAULT_OPUS_MODEL: args.model,
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: config.smallModel || args.model,
+      ANTHROPIC_SMALL_FAST_MODEL: config.smallModel || args.model,
+      API_TIMEOUT_MS: '3000000',
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+    });
   }
   return env;
 }
@@ -234,7 +271,7 @@ function renderClaude(ev) {
   if (ev.type) emit(`· ${ev.type}`);
 }
 
-const handler = args.agent === 'claude' ? renderClaude : renderCodex;
+const handler = usesClaudeCli ? renderClaude : renderCodex;
 
 child.stdout.setEncoding('utf8');
 child.stdout.on('data', (chunk) => {

@@ -75,7 +75,7 @@ try {
   }
 
   $out = & $delegate -Title 评审 -Task 核对 -Agent claude -Perm read-only -Stage $staged -Lab sample
-  Check '带 Stage 的只读请求派出' ($capture.Request.perm -eq 'read-only' -and ($out -contains 'DELEGATED  TASK-01.md'))
+  Check '显式 Claude 带 Stage 的只读请求派出' ($capture.Request.agent -eq 'claude' -and $capture.Request.perm -eq 'read-only' -and ($out -contains 'DELEGATED  TASK-01.md'))
   Check '待审文件确实复制进 lab' ((Get-Content -LiteralPath (Join-Path $sampleDir 'review.txt') -Raw -Encoding UTF8).Trim() -eq '待审内容')
   Check '默认产物根为绝对 lab 路径' ($out -ccontains "ARTIFACT_ROOT $sampleDir")
   Check '默认 cwd 是 copy' ($out -ccontains 'COPY_MODE copy')
@@ -97,7 +97,7 @@ try {
   Check 'Claude 显式 full 命中时无告警' (-not ($out -match '^WARN '))
 
   $out = & $delegate -Title '更新页面' -Task '运行 `node.js`' -Agent auto -Lab sample
-  Check 'auto 路由到 Claude 且默认 workspace 时告警' ($capture.Request.agent -eq 'claude' -and $capture.Request.perm -eq 'workspace' -and @($out -ceq $workspaceWarning).Count -eq 1)
+  Check '前端 auto 路由到 MiniMax，权限默认 workspace' ($capture.Request.agent -eq 'minimax' -and $capture.Request.perm -eq 'workspace' -and ($out -contains 'DELEGATED  TASK-01.md'))
 
   $out = & $delegate -Title 评审 -Task '安装依赖' -Agent claude -Perm workspace -Lab sample -DryRun
   Check 'DryRun 正文命中时输出一次告警并继续' ($LASTEXITCODE -eq 0 -and @($out -ceq $workspaceWarning).Count -eq 1 -and ($out -match '^DRYRUN .*perm=workspace'))

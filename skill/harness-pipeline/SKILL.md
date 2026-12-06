@@ -1,6 +1,6 @@
 ﻿---
 name: harness-pipeline
-description: 跨 harness 流水线：DeepSeek Harness 负责派单、统筹和验收。前端和设计任务默认交给 Claude Code，其他执行任务交给 Codex，独立评审可指定 Claude 只读。适用于修改代码、批量执行和独立评审，过程在 DSH 看板实时呈现。
+description: 跨 harness 流水线：DeepSeek Harness 负责派单、统筹和验收。前端和设计任务默认交给 DSH 原生子智能体的 MiniMax 路由（provider: minimax，Anthropic 兼容端点），其他执行任务交给 Codex，独立评审可指定 Claude 只读。适用于修改代码、批量执行和独立评审；executor 路线过程在 DSH 看板实时呈现。
 whenToUse: 任何"要动文件 / 要跑命令 / 要读超过 100 行 / 要批量测量"的任务。只有在纯问答、需求澄清、看一两行代码、做最终裁决时，才由本 agent 自己做。
 ---
 
@@ -20,7 +20,7 @@ whenToUse: 任何"要动文件 / 要跑命令 / 要读超过 100 行 / 要批量
 
 | 场景 | 派给谁 |
 |---|---|
-| 写代码 / 改代码 / 重构 / 修 bug | 自动路由，前端和设计交给 Claude，其余交给 Codex |
+| 写代码 / 改代码 / 重构 / 修 bug | 前端和设计 → DSH 原生子智能体 + MiniMax；其余 → Codex |
 | 跑测试、跑构建、跑 lint | Codex |
 | **跑基线、跑横评、批量测量、扫目录、统计代码量** | Codex（`-Perm full`） |
 | 装依赖、配环境、排环境故障（模拟器、SDK、网络） | Codex（`-Perm full`） |
@@ -69,9 +69,9 @@ whenToUse: 任何"要动文件 / 要跑命令 / 要读超过 100 行 / 要批量
 
 ## 什么时候用哪个 agent
 
-默认的 `-Agent auto` 会检查标题、任务正文和 `-Target`。这条流水线把前端和设计任务交给 Claude Code，因为团队在这类工作上更看重 Claude 相对 GPT 的前端设计表现。命中以下任一词即选 Claude，其余执行任务默认交给 Codex。
+默认的 `-Agent auto` 会检查标题、任务正文和 `-Target`。命中以下任一前端或设计词即选 MiniMax，其余执行任务默认交给 Codex。
 
-判定词表包括前端、页面、界面、UI、UX、样式、CSS、布局、排版、配色、视觉、组件、交互、动效、动画、响应式、设计稿、Figma、Tailwind、HTML、Vue、React、SFC。英文忽略大小写。用 `-Agent codex` 或 `-Agent claude` 可直接指定 worker；独立评审用 `-Agent claude -Perm read-only`。给 delegate 加 `-DryRun` 会在 lab 写 TASK 并显示路由理由。
+判定词表包括前端、页面、界面、UI、UX、样式、CSS、布局、排版、配色、视觉、组件、交互、动效、动画、响应式、设计稿、Figma、Tailwind、HTML、Vue、React、SFC。英文忽略大小写。用 `-Agent minimax`、`-Agent codex` 或 `-Agent claude` 可直接指定 worker；独立评审用 `-Agent claude -Perm read-only`。给 delegate 加 `-DryRun` 会在 lab 写 TASK 并显示路由理由。
 
 ## 并行扇出（完整版）
 
@@ -217,20 +217,74 @@ whenToUse: 任何"要动文件 / 要跑命令 / 要读超过 100 行 / 要批量
 - 在合并目录运行文档示例，核对输出能否复现。
 - 对照接口的生产方和消费方，核对两边使用的字段名。
 
-## 前端 / 设计类任务派给 Claude（完整版）
+## 前端 / 设计类任务：优先 DSH 原生子智能体（MiniMax）
+
+前端和设计任务默认不再启动外部 `claude` CLI，而是让**父级自己在 DSH 里开一个原生子智能体**，用 MiniMax 官方 Anthropic 兼容端点跑。看板里没有这条通道（`harness-board` 的 dispatch 只认 `codex`/`claude`），所以原生路线的工单文件和过程记录由父级自己落在 lab 目录里。
+
+### 一次原生派单的固定动作
+
+1. **先用工单脚本落盘**（复用已验收的模板与路由词表，但不派单）：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.dsh\skills\harness-pipeline\scripts\delegate.ps1" `
+  -Title "登录页样式改造" `
+  -Task "目标 / 边界 / 验收标准" `
+  -Target "src/Login.vue;src/styles/login.css" `
+  -Agent auto -DryRun
+```
+
+输出里会有 `DRYRUN agent=minimax model=MiniMax-M4 lab=<lab> task=<TASK-*.md>` 和 `route: 前端/设计类交给 MiniMax`。`-DryRun` 只写 TASK 文件并退出，不会拉起 claude CLI。
+2. **用工具派单**，显式指定 provider 与模型，`cwd` 指向同一个 lab：
+
+```
+subagent(
+  description: "登录页样式改造",
+  name: "ui-login",                 // 小写字母数字连字符，便于后续 send_message 追问
+  provider: "minimax",
+  model: "MiniMax-M4",              // 唯一允许的 MiniMax 模型，别无选择
+  prompt: "<TASK-*.md 全文>",
+  cwd: "C:\\deepseek\\.dsh\\lab\\<lab>"
+)
+```
+
+3. 子智能体返回后，父级按「收单三件套」验收：产物位置、`check-scope.ps1` 越界检查（原生路线没有 MANIFEST，用 `git status --porcelain` 或目录 diff 代替）、验收脚本自行执行。
+4. 需要返工就 `send_message` 给同一个子智能体（它保留上下文），不要重新派一个新单。
+
+### 为什么是原生子智能体
+
+- 子智能体与父级共享 DSH 的会话、工具和权限，不需要 `-Stage` 复制候选、也不受 Claude 只读沙箱限制；能直接跑 `npm install` / `vite build`。
+- 过程在 DSH 侧可见（`list_agents`、`send_message`），不再依赖看板轮询。
+
+### 前置配置（本机已落地）
+
+- provider 定义在 `%USERPROFILE%\.dsh\profiles\desktop\cordis.patch.yml` 的 `llm-pi-ai.config.providers.minimax`：`api: anthropic-messages`、`baseURL: https://api.minimax.cn/anthropic`、`apiKeyEnv: MINIMAX_API_KEY`，**只注册 `MiniMax-M4`**（contextWindow 1000000）。其他 MiniMax 模型实测效果不行，故意不注册。
+- 密钥存在 `%USERPROFILE%\.dsh\.credentials.yaml` 的 `refs.MINIMAX_API_KEY`。
+- `subagent-model-selection-settings.config.allowedModels` 只放行 `provider: minimax / model: MiniMax-M4` 一条路由，否则显式选 provider 会被拒。
+- **路由授权在会话创建时快照**：改完配置必须开新会话才生效；老会话里调用会报 `child LLM route "minimax/..." is not allowed for this Session`。
+- 自检：新会话里先 `list_subagent_models(provider: "minimax")` 应只看到 MiniMax-M4；再用 `subagent` 发一句“只回复 OK”验证连通。
+
+### 硬约束：MiniMax 只用 M4
+
+前端 / 设计任务一律 `provider: "minimax"` + `model: "MiniMax-M4"`，不要试 M3.1-Flash、M3、M2.7——实测效果不行。脚本层同样写死：`delegate.ps1` 与 `run-agent.mjs` 把 `auto`/`flash`/`m3`/`m4` 一律映射到 `MiniMax-M4`，传其他 MiniMax 模型名会直接 `exit 2`（`MINIMAX_MODEL_NOT_ALLOWED`）；`%USERPROFILE%\.dsh\secrets\minimax.json` 的 `model` 与 `smallModel` 也都是 `MiniMax-M4`。
+
+### 回退：外部 claude CLI（看板可追踪）
+
+原生路线不合适（例如需要看板看板轮播、需要 `-Verify` 预置脚本、或 DSH 侧 provider 不可用）时，仍可用 `delegate.ps1 -Agent minimax` 走本机 `claude` CLI + MiniMax 端点，过程进看板。下面的详述章节保持有效。
+
+## 前端 / 设计类任务派给 MiniMax（完整版）
 
 ### 路由词表（全表）
 
-`-Agent auto` 检查标题、任务正文和 `-Target`。正文和目标中的代码块、行内代码以及「」、“”、《》内的文字跳过匹配。以下词命中时路由到 Claude Code（英文忽略大小写）：
+`-Agent auto` 检查标题、任务正文和 `-Target`。正文和目标中的代码块、行内代码以及「」、“”、《》内的文字跳过匹配。以下词命中时路由到 MiniMax（英文忽略大小写）：
 
 页面、界面、UI、UX、样式、CSS、布局、排版、配色、视觉、组件、交互、动效、动画、响应式、设计稿、Figma、Tailwind、HTML、Vue、React、SFC。
 
-想强制指定就用 `-Agent claude` 或 `-Agent codex`；`-DryRun` 会在 lab 写 TASK 并显示路由理由。
+前端实现可显式指定 `-Agent minimax`，后端可指定 `-Agent codex`；`-DryRun` 会在 lab 写 TASK 并显示路由理由。
 
-### 为什么给 Claude
+### 本机配置
 
-- 版式、间距、状态、动效这类**视觉判断**，Claude 更稳，成品更少需要人工返工。
-- Codex 更适合接口、并发、数据、测试这类**可由命令判对错**的工作。
+- 本机 `claude` CLI 通过 Anthropic 兼容端点调用 MiniMax，配置文件为 `%USERPROFILE%\.dsh\secrets\minimax.json`，包含 `baseUrl`、`apiKey`、`model`、`smallModel`。
+- 缺配置或密钥时运行器输出 `MINIMAX_CONFIG_MISSING` 和路径，以退出码 2 结束。
 
 ### 不适用（仍归 Codex）
 
@@ -239,20 +293,15 @@ whenToUse: 任何"要动文件 / 要跑命令 / 要读超过 100 行 / 要批量
 
 ### 模型名必须原样可解析
 
-- 可用：`claude-sonnet-5-5`（完整模型 id，原样传给 `-Model`）。
-- 不可用：`sonnet5.5`、`opus5.5` 这类缩写，claude-code 会直接拒绝（`unrecognized_model`），白烧一轮。
+- **只有 `MiniMax-M4` 能在前端任务里用**（其他 MiniMax 模型实测效果不行）。
+- `auto`、`flash`、`m3`、`m3.1`、`m3-1`、`m4` 一律解析为 `MiniMax-M4`；传 `MiniMax-M3.1-Flash`、`MiniMax-M3`、`MiniMax-M2.7` 等会以 `MINIMAX_MODEL_NOT_ALLOWED`（`delegate.ps1` 为 `exit 2`）拒绝。
 - 拿不准就用 `-Model auto`，不要手写缩写。
+- 端点对未部署的模型返回 `unrecognized_model`（例如把 `MiniMax-M4` 写成不存在的小版本号）；看到这个错误先核对模型名，不要当成功收单。
 
 ### 权限
 
 - 默认 `-Perm workspace`：只改 lab 内文件，足够写 Vue / HTML / CSS。
 - 要**跑构建、装依赖**（`npm install`、`vite build`）时，首次派单就给 `-Perm full`，并在工单里写明需要执行的命令。
-
-### npm 依赖缓存
-
-有 `package-lock.json` 的前端项目，在每个 lab 的项目根目录运行 `npm ci --prefer-offline`。同一构建账号下的各个 lab 默认共用 npm 的用户缓存，可用 `npm config get cache` 核对路径。CI 需要指定可持久化的缓存时，把 `npm_config_cache` 设为各副本共用的绝对路径。
-
-`npm ci` 按锁文件在当前副本安装 `node_modules`，优先从缓存取包，缺失时从 registry 下载。各副本保有独立的依赖目录。
 
 ### 验收怎么写：把"好看"翻译成可断言的清单
 
@@ -264,22 +313,9 @@ whenToUse: 任何"要动文件 / 要跑命令 / 要读超过 100 行 / 要批量
 - **截图对比**：指定视口宽度截图，派 Claude 与基线逐张对比，差异超阈值要给出说明。父级只读结构化结论，按「验收阶梯」安排人眼终审。
 - 给 Claude 的工单**不挂 `-Verify`**。只读评审跑不了验收脚本，报告会带“未验收”。父级执行脚本并记录输出。需要 Claude 自测时用 `-Perm workspace`，在正文写明只读检查命令。
 
-### 静态资产一单交付
-
-把 AI 素材生成、压缩和性能基线量测交给同一个 worker，在同一份项目副本完成。派单时用 `$assetWorktree` 指向项目副本，用 `$assetScope` 列出可改和禁止改的文件，用 `$assetTask` 填写以下内容，并确认该 worker 能调用工单中指定的生成工具和项目命令。
-
-1. 写明素材用途、生成工具、输出路径、格式和尺寸。用项目现有的量测命令记录替换前的性能基线。
-2. 生成素材并按工单指定的命令或参数压缩，把压缩后的素材接入页面。记录压缩前后的文件体积。
-3. 用同一命令、页面、视口和构建模式复测。把最终素材路径、压缩前后体积、性能指标的基线与复测值、命令和退出码写入 `RESULT.md`。量测未完成时写明阻断项。
-
-```powershell
-.\scripts\delegate.ps1 -Title '前端静态图像素材交付' -Cwd $assetWorktree `
-  -Target $assetScope -Task $assetTask -Agent claude -Perm full
-```
-
 ### 与 Codex 的分工
 
-- **Claude**：设计 + 前端实现（组件、样式、交互）。
+- **MiniMax**：设计 + 前端实现（组件、样式、交互）。
 - **Codex**：接口、数据、测试、构建脚本。
 - 两边**改的文件必须不相交**才能并行（见「并行扇出（完整版）」）；前端依赖接口时，先冻结接口契约（字段名、状态码、示例 JSON）写进两张单，再并行。
 
@@ -373,7 +409,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.dsh\skill
 
 | 参数 | 作用 |
 |---|---|
-| `-Perm read-only\|workspace\|full` | 只读 / 只能改工作目录 / 不沙箱不审批。Claude 前端构建首次派单就给 `-Perm full`。只读评审需要 `full` 时，工单写明「只读，不许改」 |
+| `-Perm read-only\|workspace\|full` | 只读 / 只能改工作目录 / 不沙箱不审批。MiniMax 和显式 Claude 前端构建首次派单就给 `-Perm full`。只读评审需要 `full` 时，工单写明「只读，不许改」 |
 | `-Lab <名字>` | 不给就按时间自动生成 `run-MMdd-HHmm`；**目录不存在会自动创建** |
 | `-Cwd <绝对路径>` | 留空 = 在 lab 副本里跑；填了 = 直接改那个项目 |
 | `-Verify "<命令行>"` | 父预置的验收脚本；会写进 TASK 的「边界」和「验收」，并注明禁止修改脚本本身 |
@@ -468,7 +504,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.dsh\skill
 - **长任务按批增量落盘**。每批写完可独立读取的结果后再更新进度。发生 abort 时，已完成批次的半成品可用，续跑从最后完成的批次之后开始。
 - **验收先对抗自己**。先看样本再写判据。例如，先抽查同名记录的标识与来源，再决定「同名即脏数据」是否成立。每个断言打印「期望 vs 实际」，字段有差异时同时打印样本标识。
 - **交付前查默认配置**。按交付方式加载默认配置，核对 mock 和测试服务开关（如 `VITE_USE_MOCK=0`），用一次请求确认最终地址指向真实服务。
-- **Claude 前端构建权限**。`-Perm workspace` 跑不了 `npm install` 或 `node`。工单需要安装依赖、执行 Node 脚本或构建时，一开始就给 `-Perm full`。
+- **MiniMax 和显式 Claude 前端构建权限**。两者共用本机 Claude CLI，`-Perm workspace` 跑不了 `npm install` 或 `node`。工单需要安装依赖、执行 Node 脚本或构建时，一开始就给 `-Perm full`。
 
 ## 知识库 / 服务类任务（2026-12-05 实测）
 

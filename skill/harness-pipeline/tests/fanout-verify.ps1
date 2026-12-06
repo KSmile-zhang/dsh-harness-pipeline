@@ -35,7 +35,7 @@ Check 'fanout.ps1 语法' ($e2.Count -eq 0) ($e2 | ForEach-Object { $_.Message }
 Write-Output '=== 2. 关键实现点 ==='
 $dText = Get-Content $delegate -Raw -Encoding UTF8
 $fText = Get-Content $fanout -Raw -Encoding UTF8
-Check "delegate -Agent 接受 auto" ($dText -match "ValidateSet\('codex',\s*'claude',\s*'auto'\)")
+Check 'delegate -Agent 接受 codex、claude、minimax、auto' ($dText -match "ValidateSet\('codex',\s*'claude',\s*'minimax',\s*'auto'\)")
 Check 'delegate 有路由函数' ($dText -match 'function\s+Resolve-AgentRoute')
 Check 'delegate 有 -DryRun' ($dText -match '\$DryRun')
 Check 'fanout 有 -MaxParallel' ($fText -match '\$MaxParallel')
@@ -44,7 +44,7 @@ Check 'fanout 解析 JSON' ($fText -match 'ConvertFrom-Json')
 Check 'fanout 产出汇总文件' ($fText -match 'fanout-')
 $sText = Get-Content $skill -Raw -Encoding UTF8
 Check 'SKILL 写了并行扇出' ($sText -match 'fanout\.ps1')
-Check 'SKILL 写了前端交给 Claude' ($sText -match '前端')
+Check 'SKILL 写了前端交给 MiniMax' ($sText -match '(?m)^## 前端 / 设计类任务派给 MiniMax（完整版）\r?$')
 
 Write-Output '=== 3. 路由干跑（不联网、不派单）==='
 $env:DSH_LAB_ROOT = Join-Path $root '.verify-lab'
@@ -54,7 +54,7 @@ $frontOut = & powershell -NoProfile -ExecutionPolicy Bypass -File $delegate `
   -Task '把登录页的布局和样式重做：Tailwind 配色、响应式、动效，组件拆成三个。验收：本地起服务截图对比。' `
   -Agent auto -Lab 'v-front' -DryRun 2>&1
 $frontOut | ForEach-Object { "    $_" }
-Check '前端任务路由到 claude' (($frontOut -join "`n") -match 'agent=claude')
+Check '前端任务路由到 minimax' (($frontOut -join "`n") -match 'agent=minimax')
 
 $backOut = & powershell -NoProfile -ExecutionPolicy Bypass -File $delegate `
   -Title '修复并发写库' `
@@ -89,7 +89,7 @@ $fanResult = & powershell -NoProfile -ExecutionPolicy Bypass -File $fanout -Task
 $fanResult | ForEach-Object { "    $_" }
 $fanText = $fanResult -join "`n"
 Check '扇出计划数 = 3' ($fanText -match 'PLAN_TOTAL\s+3')
-Check '扇出里前端任务给了 claude' (($fanResult | Where-Object { $_ -match '详情页样式' }) -join '' -match 'agent=claude')
+Check '扇出里前端任务给了 minimax' (($fanResult | Where-Object { $_ -match '详情页样式' }) -join '' -match 'agent=minimax')
 Check '扇出里 codex 任务仍是 codex' (($fanResult | Where-Object { $_ -match '接口加超时' }) -join '' -match 'agent=codex')
 $labs = Get-ChildItem $env:DSH_LAB_ROOT -Directory -Filter 'v-fan*' -ErrorAction SilentlyContinue
 Check '扇出为每个任务建了 lab' ($labs.Count -ge 3) ("labs=" + $labs.Count)

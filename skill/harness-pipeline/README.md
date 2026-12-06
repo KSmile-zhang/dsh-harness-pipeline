@@ -1,4 +1,4 @@
-# dsh-harness-pipeline
+﻿# dsh-harness-pipeline
 
 **用 DeepSeek Harness（DSH）当统筹层，把编码交给 Codex 的 GPT 执行，把评审交给 Claude Code 的另一个模型家族。**
 

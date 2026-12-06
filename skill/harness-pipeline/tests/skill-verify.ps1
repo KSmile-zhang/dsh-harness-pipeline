@@ -17,10 +17,17 @@ function Section($title) {
   for ($k = $i + 1; $k -lt $lines.Length; $k++) { if ($lines[$k] -match '^## ') { $j = $k; break } }
   return ($j - $i)
 }
-$heads = @('## 并行扇出（完整版）', '## 前端 / 设计类任务派给 Claude（完整版）', '## 评审放在哪个检查点', '## 资料库 / 语料类任务')
+$frontendHeading = '## 前端 / 设计类任务派给 MiniMax（完整版）'
+$heads = @('## 并行扇出（完整版）', $frontendHeading, '## 评审放在哪个检查点', '## 资料库 / 语料类任务')
 foreach ($h in $heads) {
   Check "heading exists: $h" ($lines -contains $h)
   Check "section >=15 lines: $h" ((Section $h) -ge 15)
+}
+$frontendStart = [Array]::IndexOf($lines, $frontendHeading)
+$frontendEnd = $frontendStart + (Section $frontendHeading)
+foreach ($heading in '### 路由词表（全表）', '### 本机配置', '### 与 Codex 的分工', '### 只读评审') {
+  $index = [Array]::IndexOf($lines, $heading)
+  Check "$heading in MiniMax section" ($frontendStart -ge 0 -and $index -gt $frontendStart -and $index -lt $frontendEnd)
 }
 Check 'contains sonnet-5-5' ($text.Contains('sonnet-5-5'))
 Check 'contains 库外名篇探针' ($text.Contains('库外名篇探针'))
