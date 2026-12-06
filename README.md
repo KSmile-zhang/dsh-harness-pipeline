@@ -20,6 +20,13 @@
    └──────────────┘   └──────────────┘   └──────────────┘
 ```
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/architecture.dark.svg">
+  <img src="docs/architecture.svg" alt="跨 harness 流水线架构图：用户 → DSH 父会话 → delegate.ps1 → run-agent.mjs → Codex / Claude / MiniMax → lab → verify → 收单 → merge → feedback → GitHub issue → fix-issue 自动回派">
+</picture>
+
+> 可交互版本（缩放、明暗切换、点击标签跳到源码行）：[docs/architecture.html](docs/architecture.html)。图中的源码引用已按仓库 HEAD 校验。
+
 ## 为什么不是"一个 agent 干完"
 
 - **盲区不同源**：评审用的 Claude 和写代码用的 Codex 不是同一个模型家族，同一处逻辑错误同时骗过两方的概率显著下降。
