@@ -25,6 +25,8 @@ if [[ -d "$platforms/android-37.0" && ! -e "$platforms/android-37" && ! -L "$pla
     ln -sT -- android-37.0 "$platforms/android-37"
 fi
 
+# Reuse npm's user cache across project copies, fetching missing packages as needed.
+export npm_config_prefer_offline="${npm_config_prefer_offline:-true}"
 npm ci --no-audit --no-fund
 npm run build
 npx cap sync android

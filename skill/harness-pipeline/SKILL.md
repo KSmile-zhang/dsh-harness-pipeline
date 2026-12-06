@@ -248,6 +248,12 @@ whenToUse: 任何"要动文件 / 要跑命令 / 要读超过 100 行 / 要批量
 - 默认 `-Perm workspace`：只改 lab 内文件，足够写 Vue / HTML / CSS。
 - 要**跑构建、装依赖**（`npm install`、`vite build`）时，首次派单就给 `-Perm full`，并在工单里写明需要执行的命令。
 
+### npm 依赖缓存
+
+有 `package-lock.json` 的前端项目，在每个 lab 的项目根目录运行 `npm ci --prefer-offline`。同一构建账号下的各个 lab 默认共用 npm 的用户缓存，可用 `npm config get cache` 核对路径。CI 需要指定可持久化的缓存时，把 `npm_config_cache` 设为各副本共用的绝对路径。
+
+`npm ci` 按锁文件在当前副本安装 `node_modules`，优先从缓存取包，缺失时从 registry 下载。各副本保有独立的依赖目录。
+
 ### 验收怎么写：把"好看"翻译成可断言的清单
 
 不要写"界面美观"。写成能逐条 yes/no 的断言：
