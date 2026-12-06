@@ -4,22 +4,6 @@
 
 一个模型做完整条链路时，它既写代码又给自己判分，盲区是同一份的。这个仓库把三个 harness 拼成一条流水线：**DSH 负责理解需求、拆单、写验收、最终裁决；Codex 负责读代码、写代码、跑命令；Claude Code 只读评审**。每个角色的产出都落盘成文件，任何一步都能被父级独立复核。
 
-```
-        用户
-         │  需求 / 改需求
-         ▼
-   ┌──────────────┐   写 TASK-0N.md + verify.ps1
-   │ DSH (父)     │──────────────────────────────┐
-   │ 派单 / 裁决  │◄─────────────────────────────┤
-   └──────┬───────┘   RESULT.md / final.md       │
-          │ delegate.ps1                          │
-          ▼                                       │
-   ┌──────────────┐   ┌──────────────┐   ┌───────┴──────┐
-   │ Codex (GPT)  │   │ 跨 harness   │   │ Claude Code  │
-   │ 执行 / 自检  │──►│ 看板 (实时流)│◄──│ 只读评审     │
-   └──────────────┘   └──────────────┘   └──────────────┘
-```
-
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/architecture.dark.svg">
   <img src="docs/architecture.svg" alt="跨 harness 流水线架构图：用户 → DSH 父会话 → delegate.ps1 → run-agent.mjs → Codex / Claude / MiniMax → lab → verify → 收单 → merge → feedback → GitHub issue → fix-issue 自动回派">
@@ -40,7 +24,7 @@
 | 父（统筹） | DSH 主会话 + `skill/harness-pipeline/` | 拆单、写验收、派单、合并、最终裁决 |
 | 执行 | Codex CLI（`gpt-6.2-astra` 等） | 读写文件、跑命令、跑测试、自检 |
 | 设计 | Claude Code CLI（`claude-sonnet-5-5`） | 前端/UI/交互实现，可写；只读时做评审、挑错、A/B 对比 |
-| 看板 | `plugins/harness-board/` | DSH 右栏实时显示每次运行的过程、模型、权限、轮次 |
+| 看板 | `plugins/harness-board/` | DSH 右栏按当前对话隔离展示 Codex / Claude Code / DSH 任务：一级紧凑卡片 + 二级全过程详情 |
 
 ## 目录结构
 

@@ -1,14 +1,3 @@
-/**
- * Host half of @local/harness-board.
- *
- * 提供看板需要的只读/可控 HTTP 接口（同源、仅本机、要求自定义请求头）：
- *   GET  /harness-board/state            看板整体状态（实验室列表、运行记录、模型候选、当前选择）
- *   GET  /harness-board/start?agent&lab&prompt&model   启动一次 Codex / Claude Code 运行
- *   GET  /harness-board/log?run&offset   增量读取某次运行的实时日志
- *   GET  /harness-board/set?codex&claude 记住看板上的模型选择
- *
- * 进程本身由 run-agent.mjs 承担（渲染 JSON 事件流），这里只负责拉起与记账。
- */
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -18,7 +7,7 @@ export const inject = ['webServer']
 export const name = 'harness-board'
 
 const RUNNER = 'C:\\Users\\jason\\.dsh\\skills\\harness-pipeline\\scripts\\run-agent.mjs'
-const MAX_RUNS = 40
+const MAX_RUNS = 120
 const TAIL_LINES = 60
 
 const json = (body, status = 200) =>
@@ -33,6 +22,63 @@ function resolveInside(root, rel) {
   if (full !== rootFull && !full.startsWith(rootFull + path.sep)) throw new Error('path escapes lab root')
   return full
 }
+
+const normalizeAgent = (agent) => ['claude', 'minimax'].includes(agent) ? agent : 'codex'
+const sourceLabels = { codex: 'Codex', claude: 'Claude Code', dsh: 'DSH' }
+
+function logEntry(line, index) {
+  const match = line.match(/^\[([^\]]+)\]\s*(.*)$/)
+  const text = (match?.[2] ?? line).trim()
+  let kind = 'text'
+  if (/^❌|turn\.failed|VERIFY_FAIL|^⚠/.test(text)) kind = 'error'
+  else if (/^✅|ALL CHECKS PASSED|VERIFY_PASS/.test(text)) kind = 'success'
+  else if (/^🧠/.test(text)) kind = 'thought'
+  else if (/^(?:\$|🖥|🔌|✏)/.test(text)) kind = 'tool'
+  else if (/^↳/.test(text)) kind = 'result'
+  else if (/^(?:▶|·|■|🧵|🎯|ℹ)/.test(text)) kind = 'system'
+  return { index, time: match?.[1] ?? null, kind, text }
+}
+
+function previewOf(entries, title, time) {
+  const preview = entries.filter(entry => entry.text).slice(-4)
+  if (!preview.length) return [{ kind: 'system', text: title, time }]
+  return preview.map(({ kind, text, time }) => ({ kind, text: text.slice(0, 400), time }))
+}
+
+/** tool/call 参数摘要：优先提取常见关键字段，去掉 JSON 外壳与双反斜杠转义；摘要无损时不带原始 JSON，有损时把完整 JSON 放到后置行由前端折叠。 */
+const TOOL_ARG_KEYS = ['file_path', 'path', 'description', 'command', 'pattern', 'query', 'url', 'name', 'agent']
+const readableArg = (value) => String(value ?? '').replace(/\\\\/g, '\\').replace(/\s+/g, ' ').trim()
+function summarizeToolArgs(raw) {
+  const source = typeof raw === 'string' ? raw : JSON.stringify(raw ?? {})
+  const text = readableArg(source)
+  let parsed = null
+  try { parsed = JSON.parse(source) } catch { return { summary: text.slice(0, 200), raw: '' } }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { summary: text.slice(0, 200), raw: text.slice(0, 800) }
+  const keys = Object.keys(parsed)
+  const pickedKeys = TOOL_ARG_KEYS.filter(key => typeof parsed[key] === 'string' && parsed[key].trim()).slice(0, 2)
+  const picked = pickedKeys.map(key => readableArg(parsed[key]).slice(0, 140))
+  if (picked.length) {
+    const truncated = pickedKeys.some(key => readableArg(parsed[key]).length > 140)
+    const lossy = pickedKeys.length < keys.length || truncated
+    return { summary: picked.join(' · '), raw: lossy ? text.slice(0, 800) : '' }
+  }
+  // 取不到关键字段：退化成紧凑 key=value 摘要。
+  const pairs = Object.entries(parsed)
+    .filter(([, value]) => ['string', 'number', 'boolean'].includes(typeof value))
+    .slice(0, 4)
+    .map(([key, value]) => key + '=' + readableArg(value).slice(0, 60))
+  return { summary: pairs.join(' ') || text.slice(0, 200), raw: text.slice(0, 800) }
+}
+
+/** turn/end 原因 → 自然中文，避免英文 reason 裸露在中文界面里。 */
+const TURN_END_TEXT = {
+  completed: '已完成',
+  cancelled: '已取消',
+  aborted: '已中断',
+  error: '执行异常',
+  interrupted: '已中断',
+}
+const turnEndText = (kind) => TURN_END_TEXT[kind] || ('已结束（' + String(kind) + '）')
 
 export function apply(ctx, config) {
   const labRoot = path.resolve(config?.labRoot ?? 'C:\\dsh-lab')
@@ -127,10 +173,9 @@ export function apply(ctx, config) {
    */
   const dispatch = (body) => {
     const lab = String(body.lab || listLabs()[0]?.id || '')
-    const title = String(body.title || '').trim()
+    const title = String(body.title || '').trim() || String(body.prompt || lab)
     const text = String(body.text || '').trim()
     if (!lab) return { error: '缺少 lab（请传 -Lab，或先建一个 lab 目录）' }
-    if (!title) return { error: '缺少 title（工单标题不能为空）' }
     if (!text) return { error: '缺少 text（任务正文不能为空）' }
     const labDir = resolveInside(labRoot, lab)
     // 目录不存在就建：以前这里返回错误、脚本却以为是空错误，白排一轮
@@ -185,9 +230,11 @@ export function apply(ctx, config) {
     }
 
     const params = new URLSearchParams({
-      agent: body.agent === 'claude' ? 'claude' : 'codex',
+      agent: normalizeAgent(body.agent),
       lab,
       prompt: name,
+      title,
+      parentSessionId: String(body.parentSessionId || '').trim(),
     })
     // 容忍短写：传 sonnet-5-5 自动补成 claude-sonnet-5-5，省掉一轮"模型不存在"的空跑
     let requestedModel = body.model ? String(body.model).trim() : ''
@@ -214,7 +261,7 @@ export function apply(ctx, config) {
     return { ...start(params), promptWritten: name }
   }
 
-  const dispatchHandler = (req, res) => {
+  const dispatchHandler = async (req, res) => {
     const reply = (status, payload) => {
       res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
       res.end(JSON.stringify(payload))
@@ -222,18 +269,20 @@ export function apply(ctx, config) {
     if (req.headers['x-harness-board'] !== '1') return reply(403, { error: 'forbidden' })
     if (req.method !== 'POST') { res.writeHead(405, { allow: 'POST' }); return res.end() }
     let raw = ''
-    req.on('data', (chunk) => {
-      raw += chunk
-      if (raw.length > 256 * 1024) req.destroy()
-    })
-    req.on('end', () => {
-      try {
-        const result = dispatch(JSON.parse(raw || '{}'))
-        reply(result.error ? 400 : 200, result)
-      } catch (error) {
-        reply(400, { error: String(error?.message ?? error) })
+    try {
+      const chunks = []
+      let bytes = 0
+      for await (const chunk of req) {
+        bytes += Buffer.byteLength(chunk)
+        if (bytes > 256 * 1024) return reply(413, { error: 'body too large' })
+        chunks.push(Buffer.from(chunk))
       }
-    })
+      raw = Buffer.concat(chunks).toString('utf8')
+      const result = dispatch(JSON.parse(raw || '{}'))
+      reply(result.error ? 400 : 200, result)
+    } catch (error) {
+      reply(400, { error: String(error?.message ?? error) })
+    }
   }
 
   // ---- MANIFEST：每轮结束落一份"改了哪些文件、基线是哪一版" ----
@@ -448,15 +497,23 @@ export function apply(ctx, config) {
     return match ? expandSessionId(run.agent, match[1]) : null
   }
 
-  const publicRun = (run) => {
+  const publicRun = (run, legacy = false) => {
     const { tail, total } = readTail(run)
     // Codex 在 turn.completed 之后还要约 10 秒才退出（与沙箱无关，空转也要）。
     // 只要日志里出现了完成行，就先把状态翻成完成，不必等进程退出。
     const finishedEarly = run.status === 'running' && /✅ (?:Codex|Claude) 完成/.test(readLogFile(run.log))
+    const status = finishedEarly ? 'done' : ({
+      failed: 'error', stopped: 'aborted', interrupted: 'aborted',
+    }[run.status] ?? run.status)
+    const harness = run.agent === 'minimax' ? 'dsh' : run.agent
+    const title = run.title || run.prompt || run.lab
     return {
-      id: run.id,
+      id: run.id, kind: 'pipeline', harness, sourceLabel: sourceLabels[harness],
+      title, provider: run.agent, parentSessionId: run.parentSessionId || null,
+      preview: previewOf(tail.map(logEntry), title, run.startedAt),
+      canStop: status === 'running',
       agent: run.agent,
-      model: run.model,
+      model: run.model ?? null,
       decision: run.decision ?? null,
       perm: run.perm ?? null,
       lab: run.lab,
@@ -464,8 +521,8 @@ export function apply(ctx, config) {
       series: run.series ?? seriesOf(run.prompt),
       sessionId: sessionIdOf(run),
       // 现有卡片用 stopped 显示“已终止”，持久化保留 aborted。
-      status: finishedEarly ? 'done' : run.status === 'aborted' ? 'stopped' : run.status,
-      settled: Boolean(finishedEarly) === false,
+      status: legacy && !finishedEarly ? (run.status === 'aborted' ? 'stopped' : run.status) : status,
+      settled: legacy ? !finishedEarly : run.status !== 'running',
       startedAt: run.startedAt,
       endedAt: run.endedAt ?? null,
       exitCode: run.exitCode ?? null,
@@ -478,7 +535,7 @@ export function apply(ctx, config) {
   }
 
   const start = (query) => {
-    const agent = query.get('agent') === 'claude' ? 'claude' : 'codex'
+    const agent = normalizeAgent(query.get('agent'))
     const lab = query.get('lab') ?? ''
     const prompt = query.get('prompt') ?? ''
     const permRaw = query.get('perm') || saved.perm || 'workspace'
@@ -506,8 +563,9 @@ export function apply(ctx, config) {
     if (duplicated) return { error: `同一工单已在运行中：${duplicated.id}` }
 
     // 自动档：读工单正文后按规模/风险打分解算，解算结果与理由随运行记录一起返回
-    let model = query.get('model') || saved[agent]
+    let model = query.get('model') || saved[agent] || null
     let decision = null
+    if (agent === 'minimax' && (!model || model === AUTO)) model = 'MiniMax-M4'
     if (model === AUTO) {
       let promptText = ''
       try { promptText = fs.readFileSync(promptPath, 'utf8') } catch { promptText = '' }
@@ -535,6 +593,8 @@ export function apply(ctx, config) {
 
     const run = {
       id, agent, model, lab, prompt, log, perm, cwd: workDir,
+      title: query.get('title') || prompt || lab,
+      parentSessionId: query.get('parentSessionId') || null,
       resume: resumeId || null,
       series: seriesOf(prompt),
       decision,
@@ -585,9 +645,146 @@ export function apply(ctx, config) {
     return { run: publicRun(run) }
   }
 
-  const handler = (request) => {
+  // Direct creator links also cover external children with no durable transcript.
+  const childIndex = new Map()
+  const lifecycle = new Map()
+  const observe = (info, ended) => {
+    if (!info?.id || !info.parentSessionId) return
+    const previous = lifecycle.get(info.id)
+    if (ended && previous?.runId && previous.runId !== info.runId) return
+    const now = new Date().toISOString()
+    lifecycle.set(info.id, {
+      ...info, startedAt: ended ? previous?.startedAt ?? now : now,
+      endedAt: ended ? now : null,
+    })
+  }
+  ctx.on?.('subagent/start', info => observe(info, false))
+  ctx.on?.('subagent/end', info => observe(info, true))
+
+  const terminalStatus = reason => {
+    if (reason === 'aborted' || reason === 'cancelled') return 'aborted'
+    return reason === 'completed' || !reason ? 'done' : 'error'
+  }
+  const blocksOf = content => typeof content === 'string' ? [{ type: 'text', text: content }]
+    : Array.isArray(content) ? content : []
+  const bodyText = content => blocksOf(content).filter(b => b?.type === 'text').map(b => b.text).join('\n').trim()
+
+  const childDetail = async (id) => {
+    let record
+    try { record = await ctx.get?.('sessionQuery')?.readSession(id) } catch { /* use discovery metadata */ }
+    const child = childIndex.get(id)
+    const live = lifecycle.get(id)
+    const events = (record?.events ?? []).slice(record?.inheritedEventCount ?? 0)
+    const descriptor = events.find(e => e.type === 'subagent/descriptor')?.data
+    if (!child && !live && !descriptor) return null
+    const context = events.findLast(e => e.type === 'request/context')?.data ?? {}
+    const provider = descriptor?.provider || live?.provider || context.provider || 'dsh'
+    const providers = [provider, descriptor?.agentProvider].join(' ')
+    const harness = /codex/i.test(providers) ? 'codex' : /claude/i.test(providers) ? 'claude' : 'dsh'
+    const asIso = value => {
+      const date = new Date(value)
+      return value != null && Number.isFinite(date.getTime()) ? date.toISOString() : null
+    }
+    const startedAt = asIso(events[0]?.time) ?? asIso(record?.session?.createdAt) ?? live?.startedAt ?? child?.observedAt
+    const running = live ? !live.endedAt : child?.activity === 'running'
+    const reason = events.findLast(e => e.type === 'turn/end')?.data?.reason?.kind
+    const status = running ? 'running' : terminalStatus(live?.stopReason ?? reason)
+    const endedAt = running ? null : asIso(events.at(-1)?.time) ?? live?.endedAt ?? startedAt
+    let lastSeq = -1
+    let prompt = ''
+    let summary = ''
+    const entries = []
+    for (const { seq, time, type, data = {} } of events) {
+      lastSeq = Math.max(lastSeq, seq)
+      const add = (kind, label, text) => {
+        if (text?.trim()) entries.push({ seq, time: asIso(time) ?? startedAt, kind, label, text })
+      }
+      switch (type) {
+        case 'user/message': {
+          const text = bodyText(data.content ?? data.message?.content)
+          prompt ||= text
+          add('text', '用户', text)
+          break
+        }
+        case 'assistant/message': {
+          const content = data.message?.content
+          summary = bodyText(content) || summary
+          for (const block of blocksOf(content)) {
+            if (block.type === 'text') add('text', '助手', block.text)
+            if (['reasoning', 'thinking'].includes(block.type)) add('thought', '思考', block.text ?? block.thinking)
+          }
+          break
+        }
+        case 'tool/call': {
+          // label 徽章已经是工具名，text 里不再重复 data.name；参数做可读摘要，摘要有损时把完整 JSON 后置由前端折叠。
+          const { summary, raw } = summarizeToolArgs(data.arguments)
+          const text = summary || '（无参数）'
+          add('tool', data.name || '工具', raw && raw !== text ? text + '\n' + raw : text)
+          break
+        }
+        case 'tool/result': {
+          const failed = data.message?.isError
+          const label = failed ? '工具失败' : '工具结果'
+          add(failed ? 'error' : 'result', label, bodyText(data.message?.content).slice(0, 2000) || label)
+          break
+        }
+        case 'turn/end': {
+          const why = data.reason?.kind || 'completed'
+          add(why === 'completed' ? 'success' : 'error', '轮次结束', turnEndText(why))
+          break
+        }
+      }
+    }
+    const finalText = bodyText(live?.lastAssistantMessage)
+    if (finalText && finalText !== summary) {
+      entries.push({ seq: ++lastSeq, time: live.endedAt, kind: 'text', label: '助手', text: finalText })
+      summary = finalText
+    }
+    const title = descriptor?.label || child?.label || child?.name || prompt.slice(0, 100) || id
+    const item = {
+      id: 'subagent:' + id, kind: 'subagent', harness, sourceLabel: sourceLabels[harness],
+      agent: descriptor?.agentProvider || provider, title, model: descriptor?.agentModel || context.model || null,
+      provider, decision: null, perm: (descriptor?.mode ?? child?.mode) === 'external' || live?.local === false ? 'external' : 'dsh-native',
+      lab: null, prompt, status, settled: !running, startedAt, endedAt, exitCode: null,
+      cwd: record?.session?.cwd ?? null, parentSessionId: child?.parentId ?? live?.parentSessionId ?? null,
+      lines: entries.length, preview: previewOf(entries, title, startedAt), summary, canStop: running,
+    }
+    return { item, entries, lastSeq }
+  }
+
+  const scopedBoard = async sessionId => {
+    const ids = new Set()
+    let descendants = []
+    try { descendants = await ctx.get?.('subagents')?.listDescendants(sessionId) ?? [] } catch { /* optional service */ }
+    for (const child of descendants) {
+      if (child.kind !== 'child') continue
+      childIndex.set(child.id, { ...child, observedAt: childIndex.get(child.id)?.observedAt ?? new Date().toISOString() })
+      ids.add(child.id)
+    }
+    // Include lifecycle-only grandchildren once their direct creator is in scope.
+    const parents = [sessionId, ...ids]
+    for (const parent of parents) {
+      for (const info of lifecycle.values()) {
+        if (info.parentSessionId !== parent || ids.has(info.id)) continue
+        ids.add(info.id)
+        parents.push(info.id)
+      }
+    }
+    const items = runs.filter(r => r.parentSessionId && r.parentSessionId === sessionId).map(r => publicRun(r))
+    for (const id of ids) {
+      const detail = await childDetail(id)
+      if (detail) items.push(detail.item)
+    }
+    items.sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt))
+    const counts = { total: items.length, running: 0, done: 0, error: 0, aborted: 0 }
+    for (const item of items) counts[item.status]++
+    return json({ ok: true, sessionId, items, runs: items, counts })
+  }
+
+  const handler = async (request) => {
     const url = new URL(request.url)
     if (url.pathname === '/harness-board' || url.pathname === '/harness-board/') {
+      if (url.searchParams.has('sessionId')) return scopedBoard(url.searchParams.get('sessionId'))
       return json({
         ok: true,
         labRoot,
@@ -595,12 +792,25 @@ export function apply(ctx, config) {
         claudeModels,
         selected: saved,
         labs: listLabs(),
-        runs: runs.slice().reverse().map(publicRun),
+        runs: runs.slice().reverse().map(run => publicRun(run, true)),
       })
     }
-    if (url.pathname === '/harness-board/start') {
-      const result = start(url.searchParams)
-      return json(result, result.error ? 400 : 200)
+    if (url.pathname === '/harness-board/detail') {
+      const id = url.searchParams.get('id') || ''
+      if (id.startsWith('subagent:')) {
+        const detail = await childDetail(id.slice(9))
+        if (!detail) return json({ error: 'unknown subagent' }, 404)
+        const afterSeq = Number(url.searchParams.get('afterSeq') ?? -1)
+        return json({ ok: true, ...detail, entries: detail.entries.filter(e => e.seq > afterSeq), settled: detail.item.settled })
+      }
+      const run = runs.find(r => r.id === id)
+      if (!run) return json({ error: 'unknown run' }, 404)
+      const lines = readLogFile(run.log).split(/\r?\n/).filter(Boolean)
+      const offset = Math.min(lines.length, Math.max(0, Math.trunc(Number(url.searchParams.get('offset'))) || 0))
+      const item = publicRun(run)
+      // 过滤掉只有时间戳的空行（text === ''），避免前端出现空白行；nextOffset 让前端游标按行推进，不受过滤影响。
+      const entries = lines.slice(offset).map((line, i) => logEntry(line, offset + i)).filter(entry => entry.text)
+      return json({ ok: true, item, entries, offset, nextOffset: lines.length, totalLines: lines.length, settled: item.settled })
     }
     if (url.pathname === '/harness-board/full') {
       const id = url.searchParams.get('run')
@@ -608,7 +818,7 @@ export function apply(ctx, config) {
       if (!run) return json({ error: 'unknown run' }, 404)
       const lines = readLogFile(run.log).split(/\r?\n/).filter(Boolean)
       const limit = Math.min(3000, Number(url.searchParams.get('limit') ?? '1500') || 1500)
-      return json({ id: run.id, status: run.status, total: lines.length, lines: lines.slice(-limit) })
+      return json({ ok: true, id: run.id, status: run.status, total: lines.length, lines: lines.slice(-limit) })
     }
     if (url.pathname === '/harness-board/log') {
       const id = url.searchParams.get('run')
@@ -624,16 +834,6 @@ export function apply(ctx, config) {
         lines: slice,
         next: offset + slice.length,
       })
-    }
-    if (url.pathname === '/harness-board/set') {
-      const codex = url.searchParams.get('codex')
-      const claude = url.searchParams.get('claude')
-      const perm = url.searchParams.get('perm')
-      if (codex && codexModels.includes(codex)) saved.codex = codex
-      if (claude && claudeModels.includes(claude)) saved.claude = claude
-      if (perm && ['read-only', 'workspace', 'full'].includes(perm)) saved.perm = perm
-      persist()
-      return json({ selected: saved })
     }
     if (url.pathname === '/harness-board/diag') {
       const clientModules = ctx.get('clientModules')
@@ -660,103 +860,14 @@ export function apply(ctx, config) {
         allIds: entries.map((entry) => entry?.id).filter(Boolean),
       })
     }
-    if (url.pathname === '/harness-board/rework') {
-      const id = url.searchParams.get('run')
-      const source = runs.find((item) => item.id === id)
-      if (!source) return json({ error: 'unknown run' }, 404)
-
-      const labDir = resolveInside(labRoot, source.lab)
-      let reviewText = ''
-      try {
-        reviewText = fs.readFileSync(source.log.replace(/\.log$/i, '') + '.result.md', 'utf8').trim()
-      } catch { /* 回退到日志 */ }
-      if (!reviewText) {
-        const text = readLogFile(source.log)
-        const messages = text.match(/💬 (?:Claude|Codex): .*/g) ?? []
-        reviewText = messages.slice(-6).join('\n\n')
-      }
-      if (!reviewText.trim()) return json({ error: '这一轮没有可引用的评审正文' }, 400)
-
-      // 下一轮编号：沿用本 lab 已有的 TASK-N 最大编号 +1
-      const existing = fs.readdirSync(labDir).filter((file) => /^TASK-(\d+)\.md$/i.test(file))
-      const maxRound = existing.reduce((max, file) => Math.max(max, Number(file.match(/(\d+)/)?.[1] ?? 0)), 0)
-      const round = maxRound + 1
-      const suffix = String(round).padStart(2, '0')
-
-      // 边界：沿用最近一份工单里的「## 边界」段；没有就用通用边界
-      let boundary = [
-        `- 工作目录：${labDir}`,
-        '- 只改本目录下的源文件；严禁修改工作区里的原件',
-        '- 不引入新依赖；不改变现有 CLI 参数与对外行为',
-        '- 不跑真实网络/真实副作用操作；不 git commit',
-      ].join('\n')
-      const previous = fs.readdirSync(labDir)
-        .filter((file) => /^TASK.*\.md$/i.test(file))
-        .map((file) => {
-          const full = path.join(labDir, file)
-          let mtime = 0
-          try { mtime = fs.statSync(full).mtimeMs } catch { mtime = 0 }
-          return { file, mtime, text: readLogFile(full) }
-        })
-        // 取最近改过的那份工单的边界段，比"最短的一份"更贴近当前任务
-        .sort((a, b) => b.mtime - a.mtime)
-      for (const item of previous) {
-        const match = item.text.match(/##\s*边界\s*\n([\s\S]*?)(?=\n##\s|\n*$)/)
-        if (match?.[1]?.trim()) { boundary = match[1].trim(); break }
-      }
-
-      const taskName = `TASK-${suffix}.md`
-      const reviewName = `REVIEW-${suffix}.md`
-      const content = [
-        `# TASK-${suffix}：按评审意见返工（来源 ${source.id}）`,
-        '',
-        `评审方（${source.agent === 'claude' ? 'Claude Code' : 'Codex'}，只读）对上一轮改动给出如下意见。`,
-        '',
-        '**只修下面「阻断」清单；「可跟进」只记录、不修**，避免为一个非阻断项反复来回。',
-        '',
-        '## 评审原文',
-        '',
-        '```text',
-        reviewText.slice(0, 12000),
-        '```',
-        '',
-        '## 本轮要求',
-        '1. 先自己从评审原文里分出两类，写进 RESULT.md：`阻断`（不修就不算完成）/ `可跟进`（不影响本次交付）',
-        '2. 只实现「阻断」项；「可跟进」写成 TODO 列在 RESULT.md，不要顺手改',
-        '3. 若你认为某条「阻断」其实不成立，**写明理由并给出反证**，不要默默跳过',
-        '',
-        '## 边界',
-        boundary,
-        '',
-        '## 验收',
-        '1. 逐条对应上方「必须修」：每条都要在 RESULT.md 里写清改了哪、为什么',
-        '2. 不引入新依赖，不改变现有对外行为',
-        '3. 编译/语法检查通过（按项目实际情况执行）',
-        '4. 改动量应明显小于上一轮；只改与评审意见直接相关的代码',
-        '',
-        '## 交付',
-        `在 RESULT.md 追加「TASK-${suffix} 返工记录」：每条评审意见 → 怎么改的 → 怎么自测。`,
-        '',
-      ].join('\n')
-
-      try {
-        fs.writeFileSync(path.join(labDir, taskName), content, 'utf8')
-        fs.writeFileSync(path.join(labDir, reviewName), reviewText + '\n', 'utf8')
-      } catch (error) {
-        return json({ error: `写返工工单失败：${String(error?.message ?? error)}` }, 400)
-      }
-
-      const replay = new URLSearchParams({
-        agent: 'codex',
-        lab: source.lab,
-        prompt: taskName,
-      })
-      if (saved.codex) replay.set('model', saved.codex)
-      const result = start(replay)
-      return json({ ...result, promptWritten: taskName, reviewWritten: reviewName }, result.error ? 400 : 200)
-    }
     if (url.pathname === '/harness-board/stop') {
       const id = url.searchParams.get('run')
+      if (id?.startsWith('subagent:')) {
+        const service = ctx.get?.('subagents')
+        if (!service?.interruptByUser) return json({ error: 'subagents unavailable' }, 503)
+        await service.interruptByUser(id.slice(9))
+        return json({ ok: true, id, stopped: true })
+      }
       const run = runs.find((item) => item.id === id)
       if (!run) return json({ error: 'unknown run' }, 404)
       const child = children.get(id)
@@ -781,19 +892,6 @@ export function apply(ctx, config) {
         return json({ error: `终止失败：${String(error?.message ?? error)}` }, 400)
       }
     }
-    if (url.pathname === '/harness-board/rerun') {
-      const id = url.searchParams.get('run')
-      const source = runs.find((item) => item.id === id)
-      if (!source) return json({ error: 'unknown run' }, 404)
-      const replay = new URLSearchParams({
-        agent: source.agent,
-        lab: source.lab,
-        prompt: source.prompt,
-      })
-      if (source.model) replay.set('model', source.model)
-      const result = start(replay)
-      return json(result, result.error ? 400 : 200)
-    }
     if (url.pathname === '/harness-board/ping') {
       const stage = url.searchParams.get('stage') ?? 'unknown'
       const msg = url.searchParams.get('msg') ?? ''
@@ -815,27 +913,32 @@ export function apply(ctx, config) {
     return json({ error: 'not found' }, 404)
   }
 
-  ctx.effect(() =>
-    ctx.webServer.register({
-      kind: 'prefix',
-      path: '/harness-board',
-      resource: (request) => {
-        // 只接受同源页面带自定义头的请求：跨站页面无法在简单请求里伪造该头。
-        if (request.headers.get('x-harness-board') !== '1') return json({ error: 'forbidden' }, 403)
-        const origin = request.headers.get('origin')
-        if (origin && origin !== ctx.webServer.getOrigin()) return json({ error: 'forbidden' }, 403)
-        try {
-          // 让外部脚本（delegate.ps1 / 主模型）能找到当前端口：端口每次启动都会变
-          fs.writeFileSync(path.join(labRoot, '.board-port'), String(ctx.webServer.port ?? ''), 'utf8')
-        } catch { /* 端口文件写不进去不影响请求 */ }
-        try {
-          return handler(request)
-        } catch (error) {
-          return json({ error: String(error?.message ?? error) }, 400)
-        }
-      },
-    }),
-  )
+  const resource = async request => {
+    if (request.headers.get('x-harness-board') !== '1') return json({ error: 'forbidden' }, 403)
+    const origin = request.headers.get('origin')
+    if (origin && origin !== (ctx.webServer.getOrigin?.() ?? new URL(request.url).origin)) return json({ error: 'forbidden' }, 403)
+    try {
+      fs.writeFileSync(path.join(labRoot, '.board-port'), String(ctx.webServer.port ?? ''), 'utf8')
+    } catch { /* port discovery is best effort */ }
+    try {
+      return await handler(request)
+    } catch (error) {
+      return json({ error: String(error?.message ?? error) }, 400)
+    }
+  }
+
+  if (!ctx.webServer.register) {
+    const dispose = ctx.webServer.registerHttpHandler('/harness-board', async (req, res) => {
+      const url = new URL(req.url, 'http://' + req.headers.host)
+      if (url.pathname === '/harness-board/dispatch') return dispatchHandler(req, res)
+      const response = await resource({ url: url.href, headers: new Headers(req.headers) })
+      res.writeHead(response.status, Object.fromEntries(response.headers))
+      res.end(await response.text())
+    })
+    ctx.effect(() => dispose)
+    return
+  }
+  ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: '/harness-board', resource }))
 
   ctx.effect(() =>
     ctx.webServer.register({

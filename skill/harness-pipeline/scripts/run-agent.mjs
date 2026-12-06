@@ -43,9 +43,11 @@ const started = Date.now();
 const runBase = path.basename(logPath).replace(/\.log$/i, '');
 const runsDir = path.dirname(logPath);
 let logLines = 0;
-const stamp = () => new Date().toTimeString().slice(0, 8);
-const emit = (line) => {
-  const text = `[${stamp()}] ${line}`;
+const stamp = (date) => date.toTimeString().slice(0, 8);
+const emit = (line, withDate = false) => {
+  const now = new Date();
+  const day = withDate ? now.toLocaleDateString('sv-SE') + ' ' : '';
+  const text = `[${day}${stamp(now)}] ${line}`;
   process.stdout.write(text + '\n');
   fs.appendFileSync(logPath, text + '\n');
   logLines += text.split('\n').length;
@@ -103,7 +105,7 @@ function buildCommand() {
   return a.join(' ');
 }
 
-emit(`▶ ${args.agent} 开始 | perm=${args.perm || "workspace"} | cwd=${cwd} | prompt=${path.basename(promptFile)} (${prompt.length} 字符)`);
+emit(`▶ 启动 ${args.agent} | perm=${args.perm || "workspace"} | cwd=${cwd} | prompt=${path.basename(promptFile)} (${prompt.length} 字符)`, true);
 if (args.note) emit(`🎯 ${args.note}`);
 
 const command = buildCommand();

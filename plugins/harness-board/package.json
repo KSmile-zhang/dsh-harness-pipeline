@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Right-sidebar board for the cross-harness pipeline: watch Codex and Claude Code runs live, pick their models, and launch interactive sessions.",
+  "description": "Live cross-harness board for pipeline runs and subagents in the current conversation.",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -23,8 +23,7 @@
       "immediately": true,
       "inject": [
         "@deepseek-ai/dsh-client-ui-sidebar-right",
-        "@deepseek-ai/dsh-client-shortcuts",
-        "@deepseek-ai/dsh-api-terminal-controller"
+        "@deepseek-ai/dsh-client-shortcuts"
       ]
     }
   }

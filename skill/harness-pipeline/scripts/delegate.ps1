@@ -284,6 +284,7 @@ if ($stageEntries.Count) {
 
 $body = @{
   lab    = $Lab
+  parentSessionId = [string]$env:DSH_SESSION_ID
   title  = $Title
   text   = $dispatchTask
   secretVars = $secretNames

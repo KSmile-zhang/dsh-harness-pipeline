@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "跨 harness 看板",
-    "description": "右侧栏看板：实时查看 Codex 与 Claude Code 的运行过程、为它们选择模型，并在终端里交互运行。"
+    "description": "按对话实时查看 Codex、Claude Code 与 DSH 的派单、子智能体和运行详情。"
   }
 }
