@@ -51,7 +51,7 @@
   }
 
   const SOURCE_FILTERS = [['all', '全部'], ['codex', 'Codex'], ['claude', 'Claude Code'], ['dsh', 'DSH']]
-  const STATUS_FILTERS = [['all', '全部'], ['running', '运行中'], ['done', '已完成'], ['error', '异常']]
+  const STATUS_FILTERS = [['all', '全部'], ['running', '运行中'], ['done', '已完成'], ['error', '失败/中止']]
 
   /* ───────────────────────────── 基础设施 ───────────────────────────── */
 
@@ -1150,7 +1150,7 @@
           h('div', { className: 'hb-counts' },
             h('span', { className: 'hb-count' }, '总计 ', h('b', null, String(total))),
             h('span', { className: 'hb-count' + (running ? ' hb-count--busy' : '') }, '运行中 ', h('b', null, String(running))),
-            bad ? h('span', { className: 'hb-count hb-count--bad' }, '异常 ', h('b', null, String(bad))) : null),
+            bad ? h('span', { className: 'hb-count hb-count--bad' }, '失败/中止 ', h('b', null, String(bad))) : null),
           h('button', {
             type: 'button',
             className: 'hb-icon-btn' + (spinning ? ' is-busy' : ''),
@@ -1161,8 +1161,8 @@
         // 当前对话没有任何任务时不显示筛选栏：没有可筛的东西。
         items.length
           ? h('div', { className: 'hb-filters' },
-            seg('src', '按执行端筛选', '端', SOURCE_FILTERS, sourceFilter, setSourceFilter),
-            seg('st', '按状态筛选', '态', STATUS_FILTERS, statusFilter, setStatusFilter))
+            seg('src', '按执行端筛选', '执行端', SOURCE_FILTERS, sourceFilter, setSourceFilter),
+            seg('st', '按状态筛选', '状态', STATUS_FILTERS, statusFilter, setStatusFilter))
           : null,
         error ? h('div', { className: 'hb-banner' }, error) : null)
 

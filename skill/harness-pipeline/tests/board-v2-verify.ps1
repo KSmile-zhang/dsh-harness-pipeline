@@ -16,7 +16,11 @@ function Check([string]$name, [bool]$ok, [string]$detail = '') {
 }
 
 # 1. JS syntax checks
+$client = Get-Content (Join-Path $repoRoot 'plugins\harness-board\client.js') -Raw -Encoding UTF8
+Check 'visible filter labels name both groups' ($client.Contains("'按执行端筛选', '执行端'") -and $client.Contains("'按状态筛选', '状态'"))
+Check 'error filter names both included states' ($client.Contains("['error', '失败/中止']"))
 foreach ($jsFile in @(
+  (Join-Path $repoRoot 'plugins\harness-board\client.js'),
   (Join-Path $pluginDir 'index.js'),
   (Join-Path $repoRoot 'plugins\harness-board\index.js'),
   (Join-Path $skillRoot 'scripts\run-agent.mjs'),
