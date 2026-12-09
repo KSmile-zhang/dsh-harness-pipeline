@@ -80,6 +80,11 @@ try {
   Check '默认产物根为绝对 lab 路径' ($out -ccontains "ARTIFACT_ROOT $sampleDir")
   Check '默认 cwd 是 copy' ($out -ccontains 'COPY_MODE copy')
   Check '无 .git 显示指定状态' ($out -ccontains 'GIT_STATUS (not a git repo)')
+  Check 'empty Target is undeclared' ($capture.Request.writeSetDeclared -eq $false -and $capture.Request.writeSet.Count -eq 0)
+  $null = & $delegate -Title write -Task edit -Target ".\src\..\one.js;$sampleDir\dir\two.js" -Agent codex -Lab sample -Cwd $sampleDir
+  Check 'raw targets normalized against cwd' ($capture.Request.writeSetDeclared -eq $true -and ($capture.Request.writeSet -join ';') -ceq 'one.js;dir/two.js')
+  $null = & $delegate -Title write -Task edit -Target 'ok.js;*.js' -Agent codex -Lab sample
+  Check 'one ambiguous target invalidates the whole declaration' ($capture.Request.writeSetDeclared -eq $false -and $capture.Request.writeSet.Count -eq 0)
 
   $workspaceWarning = 'WARN  Claude 在 workspace 下跑不了 npm install / node（会卡在批准），前端与构建类任务请改用 -Perm full'
 

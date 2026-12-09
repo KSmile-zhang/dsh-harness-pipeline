@@ -326,9 +326,19 @@ subagent(
 ```powershell
 .\scripts\delegate.ps1 -Title "评审登录页" -Lab lab-review `
   -Stage "candidate=C:\dsh-lab\lab-ui" `
-  -Task "只读。读 candidate/RESULT.md、candidate/src/Login.vue，逐条核对断点/交互态/无障碍清单。对可见缺陷逐项报告截图相对路径、视口宽高和缺陷矩形 (x, y, width, height)，以原始截图左上角为原点，单位为截图像素。无法定位时写明原因。" `
-  -Agent claude -Perm read-only -WaitSeconds 240
+  -Task $reviewTask `
+  -Agent claude -Perm read-only -ReadOnlyReview -WaitSeconds 240
 ```
+
+父级按 [评审模板](templates/REVIEW-prompt.md) 填好 `$reviewTask`：截图先用 `-Stage` 复制进 lab，工单只给相对路径。确需突破沙箱时仅用 `-Perm full -ReadOnlyReview`；权限不等于写许可。若本机 delegate 不支持该开关，保留只读 Stage 路径，仍读不到就报未验收。
+
+显式附件在工单独立行写 `DSH_VISION_IMAGE: <lab相对路径>`，每图一行，可多张，路径须与清单一致。run-agent 将确切路径文本与对应 image block 绑定；只有实际看到绑定到该路径的附件像素并核对调用方的独特锚点，才能输出 `VISION_OK`，无需声称文件 Read 成功。附件未到达、无法解码、路径绑定不清或锚点不符时，该图直接失败，不回退到 Read。
+
+未声明显式附件的图必须逐图实际调用视觉 Read；工具不存在、空返回、错图、缺图或无法辨认锚点均失败。来源不明附件不算像素证据，禁止用 DOM、源码或文件名推断像素。无图片指令时沿用旧文本模式，不改变逐图 Read 门禁。
+
+每图记录首行只能是 `VISION_OK <path>` 或 `VISION_UNAVAILABLE <path> <原因>`：前者须描述调用方预置的独特锚点；失败必须用后者，停止该图全部视觉结论。父级核对锚点，任一必验图失败则整单视觉未验收。只读 reviewer 只返回结论，不写 REVIEW.md 或 RESULT.md。
+
+续评优先在原 lab 用 `delegate.ps1 -Resume <session-id>`；不能续跑时，父级把上轮结构化结论、缺陷编号和新截图清单交给新 run。原生一次性 subagent 不得承诺可追问。两种续评都须对新图重新执行上述逐图门禁，沿用缺陷编号。
 
 ## 评审放在哪个检查点
 
@@ -462,7 +472,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.dsh\skill
   -Lab lab-review `
   -Stage "candidate=C:\dsh-lab\lab-final;baseline=C:\dsh-lab\lab-baseline" `
   -Task "只读。依次读 candidate/TASK-01.md、candidate/RESULT.md、candidate/MANIFEST.md（相对路径，不要用绝对路径）。..." `
-  -Agent claude -Perm read-only -WaitSeconds 240
+  -Agent claude -Perm read-only -ReadOnlyReview -WaitSeconds 240
 ```
 
 ## 实战规约（2026-12-04 · 一个 19 run 的项目）
@@ -471,7 +481,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.dsh\skill
   直接用新 `-Lab` 派单，旧 lab 留作排查。
 
 - **只读评审**。只读沙箱可能同时拒绝 Bash/Read，实战中 23 秒就失败。
-  用 `-Stage` 把候选放进评审 lab 并列出相对路径，或用 `-Perm full` 并在工单写死「只读，不许改」。
+  用 `-Stage` 把候选放进评审 lab 并列出相对路径；确需突破沙箱且脚本支持时用 `-Perm full -ReadOnlyReview`，工单仍写「只读，不许改」。
 
 - **产物位置**。派单产物可能落在 `<lab>` 根，也可能落在 `<lab>\proj`。
   收单先看 delegate 打印的 `ARTIFACT_ROOT` 与 `GIT_STATUS`，再到实际根目录核对改动和验收产物。
@@ -488,8 +498,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.dsh\skill
 - **进程清理**。`pkill -f` 会匹配到包含搜索词的自身命令行。
   用字符类写法（如以 `[w]orker` 匹配 `worker`），或核对目标进程后按 PID 关闭。
 
-- **视觉评审**。本模型不能读图，截图和视觉差异由 Claude 核对。
-  视觉评审和截图验收必须派 Claude，父级只读包含截图路径、逐项结论和阻断项的结构化结论。
+- **视觉评审**。按现有路由，截图验收必须派 Claude。每图按「只读评审」过显式附件或视觉 Read 门禁；不能读图或锚点核对失败时，该图视觉未验收。父级只读结构化结论并核对锚点。
   每项可见缺陷同时记录截图相对路径、视口宽高（CSS 像素）和缺陷矩形 `(x, y, width, height)`（原始截图像素，以截图左上角为原点）。无法可靠定位时写明原因。
 
 - **构建下载**。构建机首次拉 Gradle/AGP 时，默认源可能造成长时间等待。
@@ -584,7 +593,7 @@ worker 是 GPT，能力不弱，**蠢答案通常来自含糊的工单**。一�
 3. **端到端**：模拟器/真机/浏览器跑一遍主路径，哪怕只跑一条
 4. **独立审查**：Claude 只读评审（此时它审的是"已验证过的改动"，不是"纸面改动"）
 
-图像、UI 截图和视频画面的第 4 级评审交给能读图的 Claude，再由人眼终审。Claude 逐张或逐镜头核对角色一致性、结构和禁忌项，父级只读结构化结论。音轨由终审人试听。
+图像、UI 截图和视频画面的第 4 级评审先过逐图视觉门禁，成功后才核对角色一致性、结构和禁忌项，再由人眼终审。父级只读结构化结论。音轨由终审人试听。
 
 第 2、3 步失败时**不要进入第 4 步**——先回工单给 Codex 修，再重跑阶梯。
 把 2、3 步的命令写进 TASK 的验收项，让 worker 自己跑；父只看它的输出摘要。

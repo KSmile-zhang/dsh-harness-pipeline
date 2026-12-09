@@ -38,6 +38,19 @@ function Test-DelegateStatus {
   return $StatusLine -match '^\s*status\s*:\s*done\s+exit=(?:0)?\s*$'
 }
 
+function Write-PartialFeedback([string]$Sha) {
+  if ($null -eq $remaining) {
+    Invoke-GhChecked '添加 needs-human 标签失败' @('issue', 'edit', $Issue, '--repo', $Repo, '--add-label', 'needs-human') | Out-Null
+    $left = '最终结果缺少合法 PROGRESS 剩余条数，issue 保持 open，需人工确认。'
+    $count = 'unknown'
+  } else {
+    $left = "本轮只落地了一条，issue 保持 open；预计还剩 $remaining 条，下一轮继续。如果某条你认为不该做或做不了，直接在那条下面回一句话，父级会跳过。"
+    $count = $remaining
+  }
+  Invoke-GhChecked '发送进度评论失败' @('issue', 'comment', $Issue, '--repo', $Repo, '--body', $left) | Out-Null
+  Write-Output "PARTIAL #$Issue $Sha 剩余=$count"
+}
+
 function Invoke-RepoGit {
   param([string[]]$Arguments)
 
@@ -199,8 +212,8 @@ $body
     New-Item -ItemType Directory -Path (Split-Path -Parent $resultPath) -Force | Out-Null
     Copy-Item -LiteralPath $reportedPath -Destination $resultPath -Force
   }
-  $result = (Get-Content -LiteralPath $resultPath -Raw -Encoding UTF8).Trim()
-  if (-not $result) {
+  $result = ([string](Get-Content -LiteralPath $resultPath -Raw -Encoding UTF8)).Trim()
+  if (-not $result -and -not $isFeedback) {
     throw "结果文件为空 $resultPath"
   }
   Write-Output "RESULT_FILE $resultPath"
@@ -234,11 +247,22 @@ $body
     Pop-Location
   }
   Write-Output "VERIFY_GATE $($suites.Count) 套全绿"
+  $remaining = $null
+  if ($isFeedback -and $result -cmatch '(?m)^[ \t]*PROGRESS[ \t]+(?:[^\r\n]*?[ \t]+)?剩余[ \t]*=[ \t]*([0-9]+)\z') {
+    $parsed = 0
+    if ([int]::TryParse($Matches[1], [ref]$parsed)) { $remaining = $parsed }
+  }
+  $partial = $isFeedback -and ($null -eq $remaining -or $remaining -gt 0)
   $changes = @(Invoke-RepoGit @('status', '--porcelain', '--untracked-files=all'))
   if ($changes.Count -eq 0) {
     # 验收已全绿但代码没变：说明该问题在当前代码里已经不存在，按「已修复」处理。
     $noopBody = "已确认：当前代码里该问题不存在，$($suites.Count) 套验收脚本全绿，本次无需改动。"
+    if ($partial) { $noopBody = "本轮无代码改动，$($suites.Count) 套验收脚本全绿。" }
     Invoke-GhChecked '发送无改动评论失败' @('issue', 'comment', $Issue, '--repo', $Repo, '--body', $noopBody) | Out-Null
+    if ($partial) {
+      Write-PartialFeedback ((Invoke-RepoGit @('rev-parse', 'HEAD')).Trim())
+      exit 0
+    }
     Remove-NeedsHumanLabel
     try { Invoke-GhChecked '关闭 issue 失败' @('issue', 'close', $Issue, '--repo', $Repo) | Out-Null } catch { Write-Warning $_.Exception.Message }
     Write-Output "NOOP #$Issue 已存在实现"
@@ -270,23 +294,10 @@ $body
   }
   if ($summary.Length -gt 1800) { $summary = $summary.Substring(0, 1800) + '…' }
 
-  # 反馈类 issue 是清单：一轮只做一条，worker 必须回报还剩几条未做。
-  # 有剩余就保持 open，下一轮继续；只有剩余=0 才关单。
-  $remaining = 0
-  if ($isFeedback) {
-    if ($result -match '(?m)^\s*PROGRESS[^\r\n]*?剩余\s*[=:：]?\s*(\d+)') {
-      $remaining = [int]$Matches[1]
-    } else {
-      Write-Output 'WARN worker 没有回报 PROGRESS 剩余条数，按 0 处理（可能提前关单）'
-    }
-  }
-
   $comment = "已修：$sha`n`n验收摘要`n`n$summary"
   Invoke-GhChecked '发送修复评论失败' @('issue', 'comment', $Issue, '--repo', $Repo, '--body', $comment) | Out-Null
-  if ($isFeedback -and $remaining -gt 0) {
-    $left = "本轮只落地了一条，issue 保持 open；预计还剩 $remaining 条，下一轮继续。如果某条你认为不该做或做不了，直接在那条下面回一句话，父级会跳过。"
-    Invoke-GhChecked '发送进度评论失败' @('issue', 'comment', $Issue, '--repo', $Repo, '--body', $left) | Out-Null
-    Write-Output "PARTIAL #$Issue $sha 剩余=$remaining"
+  if ($partial) {
+    Write-PartialFeedback $sha
     exit 0
   }
   Remove-NeedsHumanLabel

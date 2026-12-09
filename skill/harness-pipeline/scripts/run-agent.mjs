@@ -15,6 +15,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
+import { visionInput } from './vision-input.mjs';
 
 function parseArgs(argv) {
   const out = { agent: 'codex', perm: '', model: '', cwd: process.cwd() };
@@ -84,6 +85,7 @@ function permissionFlags() {
 function buildCommand() {
   if (usesClaudeCli) {
     const a = ['claude', '-p', '--output-format', 'stream-json', '--verbose'];
+    if (imageInput !== null) a.push('--input-format', 'stream-json');
     // 续跑：在同一会话上继续，省掉重新读文件的那几轮
     if (args.resume) a.push('--resume', args.resume);
     // MiniMax selects the exact model via ANTHROPIC_MODEL, outside the shell command.
@@ -108,6 +110,13 @@ function buildCommand() {
 emit(`▶ 启动 ${args.agent} | perm=${args.perm || "workspace"} | cwd=${cwd} | prompt=${path.basename(promptFile)} (${prompt.length} 字符)`, true);
 if (args.note) emit(`🎯 ${args.note}`);
 
+let imageInput;
+try {
+  imageInput = visionInput(prompt, path.dirname(promptFile), args.agent, args.resume);
+} catch (error) {
+  emit(`DSH_VISION_IMAGE: ${error.message}`);
+  process.exit(2);
+}
 const command = buildCommand();
 
 /**
@@ -172,7 +181,7 @@ const child = spawn(command, {
   stdio: ['pipe', 'pipe', 'pipe'],
   env: childEnv(),
 });
-child.stdin.end(prompt);
+child.stdin.end(imageInput ?? prompt);
 
 function writeAborted() {
   fs.writeFileSync(path.join(runsDir, `${runBase}.aborted.md`),

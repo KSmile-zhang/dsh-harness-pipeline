@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { execFileSync, spawn } from 'node:child_process'
+import { writeScope, writeConflict, holdsRun } from './write-set.mjs'
 
 export const inject = ['webServer']
 export const name = 'harness-board'
@@ -104,7 +105,7 @@ export function apply(ctx, config) {
   }
   if (Array.isArray(persisted?.runs)) runs = persisted.runs.filter((r) => r && r.id)
 
-  // 上次退出时还在 running 的记录，进程早已不存在：标记为中断，否则看板会一直显示运行中。
+  // A restart loses the child handle, but the saved PID may still own its write set.
   for (const run of runs) {
     if (run.status === 'running') {
       run.status = 'interrupted'
@@ -112,11 +113,12 @@ export function apply(ctx, config) {
     }
   }
 
+  const keepRun = (run, i) => i >= runs.length - MAX_RUNS || holdsRun(run)
   const persist = () => {
     try {
       fs.mkdirSync(labRoot, { recursive: true })
       // baseline 是内存里的文件快照，绝不能落盘
-      const plain = runs.slice(-MAX_RUNS).map(({ baseline, ...rest }) => rest)
+      const plain = runs.filter(keepRun).map(({ baseline, ...rest }) => rest)
       fs.writeFileSync(statePath, JSON.stringify({ selected: saved, runs: plain }, null, 2), 'utf8')
     } catch (error) {
       ctx.logger?.warn?.('harness-board: 状态写入失败', error)
@@ -192,6 +194,7 @@ export function apply(ctx, config) {
     const verify = String(body.verify || '').trim()
     const permTier = body.perm === 'read-only' || body.perm === 'readonly' ? 'read-only'
       : body.perm === 'full' ? 'full' : 'workspace'
+    const review = body.readOnlyInstruction === true || permTier === 'read-only'
 
     const content = [
       `# ${name.replace(/\.md$/i, '')}：${title}`,
@@ -203,31 +206,27 @@ export function apply(ctx, config) {
       '## 边界',
       ...(body.secretVars?.length ? [`- 凭证一律从环境变量读取：${body.secretVars.join(', ')}（不要在任何文件里写明文 key）`] : []),
       `- 工作目录：${labDir}`,
-      target ? `- 主要改动文件：${target}` : '- 只改与本目标直接相关的文件',
+      review ? `- 只读评审范围：${target || '与本目标直接相关的文件'}`
+        : target ? `- 主要改动文件：${target}` : '- 只改与本目标直接相关的文件',
       '- 不引入新依赖；不改变无关行为；不 git commit',
       // 预置脚本是本流水线最省事的一环：worker 不用碰 Gradle / 环境，直接跑它
-      verify ? `- 验收脚本（父已预置，禁止修改它本身）：\`${verify}\`` : '- 没有预置验收脚本时，用项目自带的检查命令',
+      review ? (verify ? `- 父级验收（仅由父级执行）：\`${verify}\`` : '- 无需运行验收命令')
+        : verify ? `- 验收脚本（父已预置，禁止修改它本身）：\`${verify}\`` : '- 没有预置验收脚本时，用项目自带的检查命令',
       '',
       '## 验收',
       '1. 按上面的目标逐条交付，每条都能核对',
-      verify
-        ? `2. 运行上面那条验收脚本，退出码必须为 0；把它的完整输出贴进${permTier === 'read-only' ? '最终答复' : ' RESULT.md'}`
+      ...(review ? [] : [verify
+        ? '2. 运行上面那条验收脚本，退出码必须为 0；把它的完整输出贴进 RESULT.md'
         : '2. 编译 / 语法检查通过（按项目实际情况执行）',
-      '3. 改动范围可控，不做与目标无关的重构',
+      '3. 改动范围可控，不做与目标无关的重构']),
       '',
       '## 交付',
       // 只读档位写不了文件，要求它写 RESULT.md 只会浪费轮次
-      permTier === 'read-only'
-        ? '直接在最终答复里给出结论（结论 / 依据 / 风险），不要尝试写任何文件。'
+      review
+        ? '直接在最终答复里给出结论（结论 / 依据 / 风险），不要写入或修改任何文件。'
         : '在 RESULT.md 追加一节：改了什么 → 为什么 → 怎么自测（贴验收脚本输出）→ 阻断/可跟进分列 → 遗留风险。',
       '',
     ].join('\n')
-
-    try {
-      fs.writeFileSync(path.join(labDir, name), content, 'utf8')
-    } catch (error) {
-      return { error: `写工单失败：${String(error?.message ?? error)}` }
-    }
 
     const params = new URLSearchParams({
       agent: normalizeAgent(body.agent),
@@ -258,7 +257,16 @@ export function apply(ctx, config) {
     }
     if (body.cwd) params.set('cwd', String(body.cwd))
     params.set('perm', permTier)
-    return { ...start(params), promptWritten: name }
+    const cwd = path.resolve(params.get('cwd')?.trim() || labDir)
+    const scope = { ...writeScope(cwd, body.writeSetDeclared, body.writeSet), readOnlyInstruction: review, perm: permTier }
+    const conflict = writeConflict(scope, runs)
+    if (conflict) return conflict
+    try {
+      fs.writeFileSync(path.join(labDir, name), content, 'utf8')
+    } catch (error) {
+      return { error: `写工单失败：${String(error?.message ?? error)}` }
+    }
+    return { ...start(params, scope), promptWritten: name }
   }
 
   const dispatchHandler = async (req, res) => {
@@ -279,7 +287,7 @@ export function apply(ctx, config) {
       }
       raw = Buffer.concat(chunks).toString('utf8')
       const result = dispatch(JSON.parse(raw || '{}'))
-      reply(result.error ? 400 : 200, result)
+      reply(result.code === 'WRITE_SET_CONFLICT' ? 409 : result.error ? 400 : 200, result)
     } catch (error) {
       reply(400, { error: String(error?.message ?? error) })
     }
@@ -534,7 +542,7 @@ export function apply(ctx, config) {
     }
   }
 
-  const start = (query) => {
+  const start = (query, scope) => {
     const agent = normalizeAgent(query.get('agent'))
     const lab = query.get('lab') ?? ''
     const prompt = query.get('prompt') ?? ''
@@ -557,6 +565,15 @@ export function apply(ctx, config) {
       workDir = resolved
     }
 
+    if (!scope) {
+      let files
+      try { files = JSON.parse(query.get('writeSet')) } catch { /* undeclared */ }
+      scope = { ...writeScope(workDir, query.get('writeSetDeclared') === 'true', files), perm,
+        readOnlyInstruction: query.get('readOnlyInstruction') === 'true' }
+    }
+    // Keep this check, spawn and insertion in one synchronous call.
+    const conflict = writeConflict(scope, runs)
+    if (conflict) return conflict
     const duplicated = runs.find(
       (item) => item.status === 'running' && item.agent === agent && item.lab === lab && item.prompt === prompt,
     )
@@ -592,7 +609,7 @@ export function apply(ctx, config) {
     if (resumeId) args.push('--resume', resumeId)
 
     const run = {
-      id, agent, model, lab, prompt, log, perm, cwd: workDir,
+      ...scope, id, agent, model, lab, prompt, log, perm, cwd: workDir,
       title: query.get('title') || prompt || lab,
       parentSessionId: query.get('parentSessionId') || null,
       resume: resumeId || null,
@@ -621,6 +638,7 @@ export function apply(ctx, config) {
       return { error: `启动失败：${String(error)}`, run: publicRun(run) }
     }
 
+    run.pid = child.pid
     children.set(run.id, child)
     child.on('exit', (code) => {
       children.delete(run.id)
@@ -640,7 +658,7 @@ export function apply(ctx, config) {
     })
 
     runs.push(run)
-    if (runs.length > MAX_RUNS) runs = runs.slice(-MAX_RUNS)
+    if (runs.length > MAX_RUNS) runs = runs.filter(keepRun)
     persist()
     return { run: publicRun(run) }
   }
@@ -783,6 +801,10 @@ export function apply(ctx, config) {
 
   const handler = async (request) => {
     const url = new URL(request.url)
+    if (url.pathname === '/harness-board/start' && request.method === 'POST' && url.searchParams.get('lab') && url.searchParams.get('prompt')) {
+      const result = start(url.searchParams)
+      return json(result, result.code === 'WRITE_SET_CONFLICT' ? 409 : result.error ? 400 : 200)
+    }
     if (url.pathname === '/harness-board' || url.pathname === '/harness-board/') {
       if (url.searchParams.has('sessionId')) return scopedBoard(url.searchParams.get('sessionId'))
       return json({
@@ -931,7 +953,7 @@ export function apply(ctx, config) {
     const dispose = ctx.webServer.registerHttpHandler('/harness-board', async (req, res) => {
       const url = new URL(req.url, 'http://' + req.headers.host)
       if (url.pathname === '/harness-board/dispatch') return dispatchHandler(req, res)
-      const response = await resource({ url: url.href, headers: new Headers(req.headers) })
+      const response = await resource({ url: url.href, method: req.method, headers: new Headers(req.headers) })
       res.writeHead(response.status, Object.fromEntries(response.headers))
       res.end(await response.text())
     })

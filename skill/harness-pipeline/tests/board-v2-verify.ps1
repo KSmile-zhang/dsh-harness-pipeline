@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 
 $pluginDir = 'C:\deepseek\.dsh\plugins\harness-board'
 $skillRoot = Join-Path $env:USERPROFILE '.dsh\skills\harness-pipeline'
-$repoRoot = 'C:\deepseek\publish\dsh-harness-pipeline'
+$repoRoot = Resolve-Path (Join-Path $PSScriptRoot '..\..\..')
 $failed = 0
 
 function Check([string]$name, [bool]$ok, [string]$detail = '') {
@@ -62,6 +62,7 @@ try {
   Set-Content (Join-Path $tempLabRoot '.board-port') '1'
   $capture = @{}
   function Invoke-WebRequest($Uri, $Method, $Body, $Headers, $ContentType, [switch]$UseBasicParsing, $TimeoutSec) {
+    if ($Method -ne 'POST' -or $Uri -notlike '*/dispatch') { throw "unexpected request $Method $Uri" }
     $capture.Request = [Text.Encoding]::UTF8.GetString($Body) | ConvertFrom-Json
     @{ Content = '{"run":{"id":"run-alpha","log":"alpha.log","agent":"codex","model":"gpt-6.2-astra","perm":"workspace","cwd":"C:\\tmp"}}' }
   }
@@ -73,6 +74,38 @@ try {
   $capture.Request = $null
   $null = & (Join-Path $skillRoot 'scripts\delegate.ps1') -Title '无会话标题' -Task '验证任务内容' -Agent codex -Lab 'lab-beta'
   Check 'delegate.ps1 handles empty DSH_SESSION_ID gracefully' ([string]::IsNullOrEmpty($capture.Request.parentSessionId))
+
+  $delegate = Join-Path $repoRoot 'skill\harness-pipeline\scripts\delegate.ps1'
+  $dispatch = @{ Title = 'review'; Task = 'inspect'; Agent = 'codex'; Lab = 'contract' }
+  $source = Join-Path $tempLabRoot 'source.txt'
+  Set-Content -LiteralPath $source -Value 'snapshot'
+  foreach ($perm in 'read-only', 'full', 'workspace') {
+    $capture.Request = $null
+    $null = & $delegate @dispatch -Perm $perm -Stage "sample=$source" -Verify 'check.ps1'
+    $r = $capture.Request
+    Check "POST $perm keeps permission, Verify and boolean" ($r.perm -eq $perm -and $r.verify -eq 'check.ps1' -and $r.readOnlyInstruction -is [bool] -and $r.readOnlyInstruction -eq ($perm -eq 'read-only'))
+  }
+  $null = & $delegate @dispatch -Perm full -ReadOnlyReview
+  $r = $capture.Request
+  Check 'POST full review keeps full permission' ($r.perm -eq 'full' -and $r.readOnlyInstruction -is [bool] -and $r.readOnlyInstruction)
+  $otherSpelling = Join-Path $tempLabRoot '.\SOURCE.txt'
+  $out = & $delegate @dispatch -Perm read-only -Stage "candidate=$source;baseline=$otherSpelling"
+  $warnings = @($out -match '^WARN ')
+  Check 'Stage warns once with both aliases and absolute source' ($warnings.Count -eq 1 -and $warnings[0].Contains('candidate') -and $warnings[0].Contains('baseline') -and $warnings[0] -match [regex]::Escape($source))
+  foreach ($alias in 'candidate', 'baseline') {
+    $copy = Join-Path $tempLabRoot "contract\$alias"
+    Check "Stage copied $alias" ((Test-Path -LiteralPath $copy -PathType Leaf) -and (Get-Content -LiteralPath $copy -Raw).Trim() -ceq 'snapshot')
+  }
+  $capture.Request = $null
+  $dispatch.Lab = 'conflict'
+  $stderr = [Console]::Error
+  $reason = New-Object IO.StringWriter
+  try {
+    [Console]::SetError($reason)
+    $null = & $delegate @dispatch -ReadOnlyReview -Verify 'check.ps1'
+    $conflictCode = $LASTEXITCODE
+  } finally { [Console]::SetError($stderr); $reason.Dispose() }
+  Check 'review + Verify explains conflict before lab or POST' ($conflictCode -eq 2 -and $reason.ToString() -match 'ReadOnlyReview.*Verify' -and !$capture.Request -and !(Test-Path (Join-Path $tempLabRoot 'conflict')))
 } finally {
   $env:DSH_LAB_ROOT = $prevLabRoot
   $env:DSH_SESSION_ID = $prevSessionId
@@ -293,7 +326,7 @@ try {
   const handler = routes.find((r) => r.prefix === '/harness-board')?.handler;
   assert.ok(handler, 'registered /harness-board handler');
 
-  async function callApi(method, urlPath, bodyObj = null) {
+  async function callApi(method, urlPath, bodyObj = null, route = handler) {
     const bodyStr = bodyObj ? JSON.stringify(bodyObj) : '';
     const req = {
       method,
@@ -310,7 +343,7 @@ try {
       writeHead(code, hdrs) { statusCode = code; Object.assign(headers, hdrs || {}); },
       end(chunk) { if (chunk) payload += String(chunk); },
     };
-    await handler(req, res);
+    await route(req, res);
     let json = null;
     try { json = JSON.parse(payload); } catch {}
     return { statusCode, headers, payload, json };
@@ -386,6 +419,28 @@ try {
   assert.equal(fullRes.json.ok, true);
   assert.ok(Array.isArray(fullRes.json.lines) && fullRes.json.lines.length >= 4);
 
+  const repo = await import(pathToFileURL(process.argv[2]).href);
+  const repoRoutes = new Map();
+  repo.apply({ ...ctx, webServer: { registerHttpHandler(prefix, fn) { repoRoutes.set(prefix, fn); return () => {}; } } }, { labRoot });
+  const dispatch = repoRoutes.get('/harness-board');
+  assert.ok(dispatch);
+  for (const [perm, flag, review] of [['read-only', false, true], ['full', true, true], ['full', undefined, false], ['workspace', 'true', false]]) {
+    const lab = `contract-${perm}-${flag}`;
+    const cwd = path.join(labRoot, 'missing'); // TASK is written before start validates cwd; no worker runs.
+    const r = await callApi('POST', '/harness-board/dispatch', { lab, cwd, text: 'inspect', perm, readOnlyInstruction: flag, verify: 'check.ps1' }, dispatch);
+    assert.equal(r.statusCode, 400);
+    assert.ok(r.json.error.includes(cwd));
+    const task = fs.readFileSync(path.join(labRoot, lab, 'TASK-01.md'), 'utf8');
+    if (review) {
+      assert.match(task, /最终答复.*不要写入或修改任何文件/);
+      assert.match(task, /父级验收.*check\.ps1/);
+      assert.doesNotMatch(task, /RESULT\.md|运行上面那条验收脚本|编译 \/ 语法检查通过/);
+    } else {
+      assert.match(task, /验收脚本.*check\.ps1/);
+      assert.match(task, /运行上面那条验收脚本.*RESULT\.md/);
+      assert.match(task, /在 RESULT\.md 追加/);
+    }
+  }
   console.log('NODE_HARNESS_OK');
 } finally {
   fs.rmSync(labRoot, { recursive: true, force: true });
@@ -395,7 +450,7 @@ try {
 $tmpMjs = Join-Path ([IO.Path]::GetTempPath()) ('board-v2-test-' + [guid]::NewGuid().ToString('N') + '.mjs')
 try {
   [IO.File]::WriteAllText($tmpMjs, $nodeTest, [Text.UTF8Encoding]::new($false))
-  $nodeOut = & node $tmpMjs 2>&1
+  $nodeOut = & node $tmpMjs (Join-Path $repoRoot 'plugins\harness-board\index.js') 2>&1
   $nodeOk = ($LASTEXITCODE -eq 0) -and (($nodeOut -join "`n").Contains('NODE_HARNESS_OK'))
   Check 'index.js functional harness (isolation, subagents, detail, stop, legacy 404)' $nodeOk ($nodeOut -join ' | ')
 } finally {

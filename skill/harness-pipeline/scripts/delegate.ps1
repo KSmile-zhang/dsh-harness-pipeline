@@ -15,10 +15,17 @@
   [int]$WaitSeconds = 0,
   [string]$SecretVar = '',
   [switch]$DryRun,
-  [switch]$RouteOnly
+  [switch]$RouteOnly,
+  [switch]$ReadOnlyReview
 )
 
 $ErrorActionPreference = 'Stop'
+
+if ($ReadOnlyReview -and $Verify.Trim()) {
+  [Console]::Error.WriteLine('-ReadOnlyReview 与 -Verify 不能同时使用：只读评审不执行验收脚本。')
+  exit 2
+}
+$readOnlyInstruction = $ReadOnlyReview -or $Perm -eq 'read-only'
 
 function Write-ArtifactGitStatus {
   param([string]$Root)
@@ -237,10 +244,10 @@ if ($Resume -and $automatic -and -not $PSBoundParameters.ContainsKey('Model')) {
   }
 }
 
-$boundary = @(
+$boundary = if ($readOnlyInstruction) { $Target } else { @(
   if ($Target.Trim()) { $Target } else { '- 可改文件：<未指定，请父级确认>' }
   '- 禁止改：<占位>（只写"只改 Z"不够，必须列禁止列表）'
-) -join "`n"
+) -join "`n" }
 $acceptance = $Verify
 if ($Agent -ne 'codex' -and $Verify.Trim()) {
   Write-Output "WARN  $Agent 跑不了验收脚本，-Verify 已改写为「父级验收」"
@@ -264,23 +271,54 @@ if ($DryRun) {
 }
 # --- -Stage：把候选/基线复制进 lab，让只读评审能在 cwd 内读到 ---
 if ($stageEntries.Count) {
-  foreach ($entry in $stageEntries) {
+  $copies = foreach ($entry in $stageEntries) {
     $alias = $null
     $source = $entry
     if ($entry -match '^([^=]+)=(.+)$') {
       $alias = $Matches[1].Trim()
       $source = $Matches[2].Trim()
     }
-    if (-not (Test-Path $source)) { throw "Stage 源路径不存在：$source" }
-    $resolved = (Resolve-Path $source).Path
+    if (-not (Test-Path -LiteralPath $source)) { throw "Stage 源路径不存在：$source" }
+    $resolved = (Resolve-Path -LiteralPath $source).ProviderPath
     if (-not $alias) { $alias = Split-Path $resolved -Leaf }
+    [pscustomobject]@{ Alias = $alias; Source = $resolved }
+  }
+  foreach ($group in ($copies | Group-Object Source)) {
+    $aliases = @($group.Group.Alias | Select-Object -Unique)
+    if ($aliases.Count -gt 1) {
+      Write-Output "WARN  Stage 同源：$($aliases -join ', ') <- $($group.Name)"
+    }
+  }
+  foreach ($copy in $copies) {
+    $resolved = $copy.Source
+    $alias = $copy.Alias
     $destination = Join-Path $labDir $alias
     if (Test-Path $destination) { Remove-Item $destination -Recurse -Force }
-    Copy-Item $resolved $destination -Recurse -Force
+    Copy-Item -LiteralPath $resolved -Destination $destination -Recurse -Force
     $count = (Get-ChildItem $destination -Recurse -File -ErrorAction SilentlyContinue | Measure-Object).Count
     Write-Output ("staged      : " + $alias + " <- " + $resolved + " (" + $count + " files)")
   }
 }
+
+# Parse only the caller's literal targets, never the generated prompt boundary.
+$writeSet = @()
+try {
+  $baseDir = if ($Cwd) { $Cwd } else { $labDir }
+  $baseDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($baseDir)
+  $prefix = $baseDir.TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar
+  foreach ($entry in ($Target -split ';')) {
+    $item = $entry.Trim()
+    if (!$item -or $item -match '[\x00-\x1f<>"|*?]' -or ($item -replace '^[A-Za-z]:[\\/]', '') -match ':') { throw 'Not a literal path' }
+    $absolute = [IO.Path]::IsPathRooted($item)
+    $full = [IO.Path]::GetFullPath([IO.Path]::Combine($baseDir, $item)).TrimEnd('\','/')
+    if ($Resume -and !$Cwd -and ($absolute -or $item -match '(^|[\\/])\.\.([\\/]|$)')) {
+      # Only the board knows the inherited cwd; do not rebase against the lab.
+      $writeSet += $item.Replace('\','/')
+    } elseif ($full -eq $prefix.TrimEnd('\','/')) { $writeSet += '.' }
+    elseif ($full.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) { $writeSet += $full.Substring($prefix.Length).Replace('\','/') }
+    else { $writeSet += [IO.Path]::GetFullPath([IO.Path]::Combine($baseDir,$item)).Replace('\','/') }
+  }
+} catch { $writeSet = @() }
 
 $body = @{
   lab    = $Lab
@@ -289,11 +327,14 @@ $body = @{
   text   = $dispatchTask
   secretVars = $secretNames
   target = $boundary
+  writeSet = $writeSet
+  writeSetDeclared = $writeSet.Count -gt 0
   cwd    = $Cwd
   verify = $Verify
   agent  = $Agent
   model  = $Model
   perm   = $Perm
+  readOnlyInstruction = $readOnlyInstruction
   resumeOf = $Resume
 } | ConvertTo-Json -Compress
 
